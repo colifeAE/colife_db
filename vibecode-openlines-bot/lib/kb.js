@@ -9,7 +9,10 @@ export function pickRelevantContext(knowledgeBase, question, maxChars = 5000) {
   if (!text) return '';
   if (text.length <= maxChars) return text;
   const q = String(question || '').toLowerCase();
-  const tokens = q.split(/[^\p{L}\p{N}]+/u).filter((t) => t.length > 2);
+  const tokens = q.split(/[^\p{L}\p{N}]+/u).filter((t) => t.length > 2 || /[\u3400-\u9FFF]/.test(t));
+  for (const ch of q) {
+    if (/[\u3400-\u9FFF]/.test(ch) && !tokens.includes(ch)) tokens.push(ch);
+  }
   const lines = text.split(/\n+/);
   const scored = lines.map((line, idx) => {
     const lower = line.toLowerCase();

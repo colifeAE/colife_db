@@ -51,6 +51,9 @@ export function createMessageDebouncer(opts) {
     buf.parts = [];
     try {
       await onFlush(dialogId, parts);
+    } catch (err) {
+      buf.parts = parts.concat(buf.parts);
+      throw err;
     } finally {
       buf.flushing = false;
       if (buf.parts.length) {
@@ -58,7 +61,12 @@ export function createMessageDebouncer(opts) {
           await flush(dialogId);
         } else {
           buf.timer = schedule(() => {
-            flush(dialogId).catch(() => {});
+            flush(dialogId).catch((flushErr) => {
+              console.error('message debounce flush failed', {
+                dialogId,
+                error: flushErr instanceof Error ? flushErr.message : String(flushErr),
+              });
+            });
           }, delayMs);
         }
       } else {
@@ -86,18 +94,27 @@ export function createMessageDebouncer(opts) {
     if (buf.timer) clearSchedule(buf.timer);
     if (buf.flushing) return;
     buf.timer = schedule(() => {
-      flush(id).catch(() => {});
+      flush(id).catch((err) => {
+        console.error('message debounce flush failed', {
+          dialogId: id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
     }, delayMs);
   }
 
   /**
    * @param {string} dialogId
+   * @returns {Array<{ text: string, event: object }>}
    */
   function clear(dialogId) {
-    const buf = buffers.get(String(dialogId || ''));
-    if (!buf) return;
+    const id = String(dialogId || '');
+    const buf = buffers.get(id);
+    if (!buf) return [];
     if (buf.timer) clearSchedule(buf.timer);
-    buffers.delete(String(dialogId || ''));
+    const parts = buf.parts;
+    buffers.delete(id);
+    return parts;
   }
 
   /**
@@ -106,6 +123,15 @@ export function createMessageDebouncer(opts) {
    */
   function pendingCount(dialogId) {
     return buffers.get(String(dialogId || ''))?.parts.length || 0;
+  }
+
+  /**
+   * @param {string} dialogId
+   * @returns {Array<{ text: string, event: object }>}
+   */
+  function snapshot(dialogId) {
+    const parts = buffers.get(String(dialogId || ''))?.parts || [];
+    return parts.map((part) => ({ text: String(part?.text || ''), event: part.event }));
   }
 
   /**
@@ -121,7 +147,7 @@ export function createMessageDebouncer(opts) {
     };
   }
 
-  return { enqueue, flush, clear, pendingCount, status, delayMs };
+  return { enqueue, flush, clear, pendingCount, snapshot, status, delayMs };
 }
 
 /**

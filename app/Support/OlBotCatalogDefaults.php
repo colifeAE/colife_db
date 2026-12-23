@@ -20,10 +20,24 @@ final class OlBotCatalogDefaults
     /**
      * @var list<string>
      */
+    public const HK_SCENARIOS = [
+        'corporate_accommodation',
+        'non_target',
+        'out_of_budget',
+        'postponed',
+        'private_apartment',
+        'sharing',
+        'short_term',
+    ];
+
+    /**
+     * @var list<string>
+     */
     public const SKILLS = [
         'robot_message',
         'operator_summary',
         'client_notices',
+        'ignore_messages',
         'runtime_gates',
     ];
 

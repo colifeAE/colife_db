@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import express from 'express';
 import { createBotWorker } from './lib/bot.js';
 import { findBotBySlug, loadBots } from './lib/bots.js';
@@ -7,6 +8,7 @@ import { computePostponedFromDate, loadScenarioNames } from './lib/scenarios.js'
 import { getAiModel, getBotSetting, getBotSettingJson } from './lib/settings.js';
 
 const port = Number(process.env.PORT || 3000);
+const host = String(process.env.HOST || '127.0.0.1').trim() || '127.0.0.1';
 const apiKey = process.env.VIBE_API_KEY || '';
 const sandboxToken = String(process.env.SANDBOX_TOKEN || process.env.OL_BOT_SANDBOX_TOKEN || '').trim();
 
@@ -37,11 +39,7 @@ async function startWorkerForBot(row) {
   const currency = fieldMapping && typeof fieldMapping === 'object'
     ? String(fieldMapping.currency || '').trim()
     : '';
-  const crmWebhook = await getBotSetting(
-    row.id || null,
-    'crm_webhook',
-    String(process.env.CRM_WEBHOOK || '').trim(),
-  );
+  const crmWebhook = await getBotSetting(row.id || null, 'crm_webhook', '');
   const allowedScenarios = await loadScenarioNames(row.id || null);
   await warmBotHandbooks(row.id || null);
   await warmApartmentsCache(row.portal_id || null);
@@ -71,8 +69,22 @@ async function startWorkerForBot(row) {
     worker.runtime = runtime;
   }
   workers.set(key, worker);
+  worker.identity = workerIdentity(row);
   console.log(`bot worker ready slug=${row.slug} bitrix=${row.bitrix_bot_id} enabled=${row.enabled}`);
   return worker;
+}
+
+/**
+ * @param {import('./lib/bots.js').OlBotRow} row
+ * @returns {string}
+ */
+function workerIdentity(row) {
+  return [
+    row.bitrix_bot_id,
+    row.openline_id || '',
+    row.portal_id || '',
+    row.crm_enabled ? '1' : '0',
+  ].join('|');
 }
 
 /**
@@ -86,6 +98,14 @@ async function syncWorkers() {
     seen.add(row.slug);
     const existing = workers.get(row.slug);
     if (!existing) {
+      await startWorkerForBot(row);
+      continue;
+    }
+    if (existing.identity !== workerIdentity(row)) {
+      const runtime = runtimes.get(row.slug);
+      if (runtime) runtime.stop();
+      runtimes.delete(row.slug);
+      workers.delete(row.slug);
       await startWorkerForBot(row);
       continue;
     }
@@ -121,6 +141,26 @@ setInterval(() => {
 const app = express();
 app.use(express.json({ limit: '1mb' }));
 
+/** @type {Map<string, number[]>} */
+const sandboxTurnHits = new Map();
+
+/**
+ * @param {string} sessionId
+ * @returns {boolean}
+ */
+function sandboxTurnAllowed(sessionId) {
+  const now = Date.now();
+  const key = String(sessionId || '');
+  const recent = (sandboxTurnHits.get(key) || []).filter((at) => now - at < 60_000);
+  if (recent.length >= 30) {
+    sandboxTurnHits.set(key, recent);
+    return false;
+  }
+  recent.push(now);
+  sandboxTurnHits.set(key, recent);
+  return true;
+}
+
 /**
  * @param {import('express').Request} req
  * @returns {boolean}
@@ -128,35 +168,18 @@ app.use(express.json({ limit: '1mb' }));
 function sandboxAuthorized(req) {
   if (!sandboxToken) return false;
   const header = String(req.header('X-Sandbox-Token') || '');
-  return header !== '' && header === sandboxToken;
+  const left = Buffer.from(header);
+  const right = Buffer.from(sandboxToken);
+  if (left.length !== right.length) return false;
+  return timingSafeEqual(left, right);
 }
 
 app.get('/', (_req, res) => {
-  const status = [...workers.entries()].map(([slug, worker]) => ({
-    slug,
-    ...(worker.runtime?.getStatus?.() || { botId: worker.botId, enabled: false }),
-  }));
-  res.type('html').send(`<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Colife AI Open Channels bot</title>
-</head>
-<body>
-  <h1>Colife AI Open Channels bot</h1>
-  <p>Status: running · bots ${workers.size}</p>
-  <pre>${escapeHtml(JSON.stringify(status, null, 2))}</pre>
-</body>
-</html>`);
+  res.json({ ok: true });
 });
 
 app.get('/health', (_req, res) => {
-  res.json({
-    ok: true,
-    bots: [...workers.keys()],
-    enabled: [...runtimes.keys()],
-  });
+  res.json({ ok: true });
 });
 
 app.post('/sandbox/turn', async (req, res) => {
@@ -167,8 +190,17 @@ app.post('/sandbox/turn', async (req, res) => {
   const botSlug = String(req.body?.bot || '').trim();
   const sessionId = String(req.body?.sessionId || '').trim();
   const text = String(req.body?.text || '').trim();
-  if (!botSlug || !sessionId || !text) {
-    res.status(422).json({ ok: false, error: 'bot_session_text_required' });
+  const fileId = req.body?.fileId;
+  if (text.length > 5000) {
+    res.status(422).json({ ok: false, error: 'text_too_long' });
+    return;
+  }
+  if (!botSlug || !sessionId || (!text && (fileId == null || String(fileId).trim() === ''))) {
+    res.status(422).json({ ok: false, error: 'bot_session_text_or_file_required' });
+    return;
+  }
+  if (!sandboxTurnAllowed(`${botSlug}:${sessionId}`)) {
+    res.status(429).json({ ok: false, error: 'rate_limited' });
     return;
   }
   let worker = workers.get(botSlug);
@@ -182,7 +214,7 @@ app.post('/sandbox/turn', async (req, res) => {
   }
   try {
     const debounce = req.body?.debounce === true || req.body?.debounce === 1 || req.body?.debounce === '1';
-    const result = await worker.handleSandboxTurn(sessionId, text, { debounce });
+    const result = await worker.handleSandboxTurn(sessionId, text, { debounce, fileId });
     res.json(result);
   } catch (err) {
     res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -251,17 +283,6 @@ app.post('/sandbox/reset', async (req, res) => {
   res.json(worker.resetSandbox(sessionId));
 });
 
-app.listen(port, () => {
-  console.log(`listening on ${port}, bots=${[...workers.keys()].join(',') || 'none'}`);
+app.listen(port, host, () => {
+  console.log(`listening on ${host}:${port}, bots=${[...workers.keys()].join(',') || 'none'}`);
 });
-
-/**
- * @param {string} value
- * @returns {string}
- */
-function escapeHtml(value) {
-  return String(value)
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;');
-}

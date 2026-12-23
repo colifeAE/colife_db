@@ -2,10 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createBotWorker } from '../lib/bot.js';
+import { query, closePool } from '../lib/db.js';
+import { getBotSetting } from '../lib/settings.js';
 import { setVibeTestHooks } from '../lib/vibe.js';
 import {
   crmEnabled,
-  createDeal,
   getDeal,
   readDealOlFields,
 } from '../lib/crm.js';
@@ -310,6 +311,29 @@ function verifyCrm(item, state, dealFields) {
   return { ok: checks.every((c) => c.ok), checks };
 }
 
+/** @type {{ id: number, portal_id: number, slug: string }|null} */
+let e2eBotRow = null;
+
+/**
+ * @returns {Promise<{ id: number, portal_id: number, slug: string }>}
+ */
+async function loadE2eBot() {
+  if (e2eBotRow) return e2eBotRow;
+  const bitrixId = String(botId || '').trim();
+  const rows = await query(
+    'SELECT id, portal_id, slug FROM ol_bot_bots WHERE bitrix_bot_id = :bitrix_id LIMIT 1',
+    { bitrix_id: bitrixId },
+  );
+  const row = rows?.[0];
+  if (!row) throw new Error(`OL bot not found for BOT_ID=${bitrixId}`);
+  e2eBotRow = {
+    id: Number(row.id),
+    portal_id: Number(row.portal_id),
+    slug: String(row.slug || ''),
+  };
+  return e2eBotRow;
+}
+
 async function runScenario(item) {
   /** @type {string[]} */
   const outbound = [];
@@ -326,9 +350,13 @@ async function runScenario(item) {
     },
   });
 
+  const botRow = await loadE2eBot();
   const worker = createBotWorker({
     apiKey,
     botId,
+    botDbId: botRow.id,
+    portalId: botRow.portal_id,
+    botSlug: botRow.slug,
     model,
     pollMs: 60_000,
     catalogRefreshMs: 24 * 60 * 60 * 1000,
@@ -336,16 +364,18 @@ async function runScenario(item) {
   });
   const dialogId = `e2e-${item.scenario}-${Date.now()}`;
   const state = worker.store.get(dialogId);
+  state.extras = state.extras || {};
+  state.extras.botDbId = botRow.id;
+  state.extras.portalId = botRow.portal_id;
 
   let dealId = null;
   if (crmEnabled()) {
-    const webhook = String(process.env.CRM_WEBHOOK || '').replace(/\/+$/, '');
-    dealId = await createDeal(webhook, 'Test AI');
+    const webhook = String(await getBotSetting(botRow.id, 'crm_webhook', '')).replace(/\/+$/, '');
+    dealId = String(process.env.E2E_DEAL_ID || '').trim();
+    if (!webhook) throw new Error(`crm_webhook empty for bot_id=${botRow.id}`);
+    if (!dealId) throw new Error('E2E_DEAL_ID required when CRM is enabled');
     state.dealId = dealId;
-    state.extras = state.extras || {};
     state.extras.crmWebhook = webhook;
-    state.extras.botDbId = 1;
-    state.extras.portalId = 1;
     console.log(`[${item.scenario}] CRM deal #${dealId}`);
   }
 
@@ -383,7 +413,7 @@ async function runScenario(item) {
   if (item.crmExpect) {
     if (crmEnabled() && state.dealId) {
       try {
-        const webhook = String(process.env.CRM_WEBHOOK || '').replace(/\/+$/, '');
+        const webhook = String(state.extras?.crmWebhook || '').replace(/\/+$/, '');
         const deal = await getDeal(state.dealId, webhook);
         dealFields = await readDealOlFields(deal, state);
         console.log(`[${item.scenario}] CRM fields:`, JSON.stringify(dealFields));
@@ -474,10 +504,12 @@ async function main() {
   }
   console.log(`saved ${outPath}`);
   console.log(`saved ${batchPath}`);
+  await closePool();
   process.exit(failed.length ? 1 : 0);
 }
 
-main().catch((err) => {
+main().catch(async (err) => {
   console.error(err);
+  await closePool();
   process.exit(1);
 });

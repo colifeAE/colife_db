@@ -73,22 +73,22 @@ export async function loadToolSchemas(scopeKey = 'main', opts = {}) {
   for (const name of names) {
     const raw = await loadTemplate(name, 'tool', opts);
     if (!raw) {
-      console.error('tool schema body missing', { name, botId: opts.botId });
-      continue;
+      throw new Error(`tool schema body missing name=${name} botId=${opts.botId ?? 'null'}`);
     }
+    let schema;
     try {
-      const schema = JSON.parse(raw);
-      tools.push({
-        type: 'function',
-        function: {
-          name: schema.name,
-          description: schema.description,
-          parameters: schema.parameters,
-        },
-      });
+      schema = JSON.parse(raw);
     } catch (err) {
-      console.error('tool schema parse failed', { name, error: err?.message || err });
+      throw new Error(`tool schema parse failed name=${name}: ${err instanceof Error ? err.message : String(err)}`);
     }
+    tools.push({
+      type: 'function',
+      function: {
+        name: schema.name,
+        description: schema.description,
+        parameters: schema.parameters,
+      },
+    });
   }
   return tools;
 }

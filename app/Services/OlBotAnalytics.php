@@ -130,6 +130,7 @@ class OlBotAnalytics
     public function chats(?int $botId = null, int $page = 1, int $perPage = 50, ?string $q = null): array
     {
         $query = OlBotChat::query()
+            ->with('bot.portal')
             ->where('is_sandbox', false)
             ->orderByDesc('started_at');
         if ($botId !== null) {
@@ -200,6 +201,7 @@ class OlBotAnalytics
             'price_unit',
             'price',
             'price_variants_json',
+            'is_test',
             'synced_at',
         ]);
 

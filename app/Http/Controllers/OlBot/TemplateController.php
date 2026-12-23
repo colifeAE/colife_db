@@ -334,7 +334,27 @@ class TemplateController extends Controller
             'scope' => ['nullable', 'string', 'max:128'],
         ]);
 
+        if (! $this->isAllowedTemplateKey($bot, $data['template_key'], $data['kind'])) {
+            return redirect()
+                ->to($this->editUrlForScope($bot, $data['scope'] ?? 'main'))
+                ->with('status', 'Unknown template key: '.$data['template_key']);
+        }
+        $bodyError = $this->templateBodyError($data['template_key'], $data['kind'], $data['body']);
+        if ($bodyError !== null) {
+            return redirect()
+                ->to($this->editUrlForScope($bot, $data['scope'] ?? $data['template_key']))
+                ->with('status', $bodyError);
+        }
+
         DB::transaction(function () use ($data, $request, $bot): void {
+            OlBotTemplateVersion::query()
+                ->where('bot_id', $bot->id)
+                ->where('template_key', $data['template_key'])
+                ->where('kind', $data['kind'])
+                ->where('is_active', true)
+                ->lockForUpdate()
+                ->get();
+
             OlBotTemplateVersion::query()
                 ->where('bot_id', $bot->id)
                 ->where('template_key', $data['template_key'])
@@ -422,6 +442,14 @@ class TemplateController extends Controller
                 ->where('template_key', $version->template_key)
                 ->where('kind', $version->kind)
                 ->where('is_active', true)
+                ->lockForUpdate()
+                ->get();
+
+            OlBotTemplateVersion::query()
+                ->where('bot_id', $bot->id)
+                ->where('template_key', $version->template_key)
+                ->where('kind', $version->kind)
+                ->where('is_active', true)
                 ->update(['is_active' => false]);
 
             OlBotTemplateVersion::query()->create([
@@ -459,7 +487,7 @@ class TemplateController extends Controller
     }
 
     /**
-     * @return array{0: \Illuminate\Support\Collection<string, OlBotTemplateVersion>, 1: \Illuminate\Database\Eloquent\Collection<int, OlBotTemplateVersion>, 2: array<string, \Illuminate\Support\Collection<int, string>>}
+     * @return array{0: \Illuminate\Support\Collection<string, OlBotTemplateVersion>, 1: \Illuminate\Support\Collection<int, OlBotTemplateVersion>, 2: array<string, \Illuminate\Support\Collection<int, string>>}
      */
     private function catalog(OlBotBot $bot): array
     {
@@ -470,11 +498,22 @@ class TemplateController extends Controller
             ->get()
             ->keyBy('template_key');
 
-        $history = OlBotTemplateVersion::query()
+        $history = collect();
+        $historyKeys = OlBotTemplateVersion::query()
             ->where('bot_id', $bot->id)
-            ->orderByDesc('id')
-            ->limit(200)
-            ->get(['id', 'bot_id', 'template_key', 'kind', 'note', 'is_active', 'created_by', 'created_at']);
+            ->distinct()
+            ->pluck('template_key');
+        foreach ($historyKeys as $historyKey) {
+            $history = $history->merge(
+                OlBotTemplateVersion::query()
+                    ->where('bot_id', $bot->id)
+                    ->where('template_key', $historyKey)
+                    ->orderByDesc('id')
+                    ->limit(40)
+                    ->get(['id', 'bot_id', 'template_key', 'kind', 'note', 'is_active', 'created_by', 'created_at']),
+            );
+        }
+        $history = $history->sortByDesc('id')->values();
 
         $bindings = OlBotScopeTool::query()
             ->where('bot_id', $bot->id)
@@ -696,6 +735,49 @@ class TemplateController extends Controller
         }
 
         return '# '.$name."\n\n";
+    }
+
+    /**
+     * @param  string  $templateKey
+     * @param  string  $kind
+     */
+    private function isAllowedTemplateKey(OlBotBot $bot, string $templateKey, string $kind): bool
+    {
+        if (in_array($templateKey, ['main', 'memory', 'shared_preamble'], true)) {
+            return $kind === 'instruction';
+        }
+        if (in_array($templateKey, ['activate_scenario', 'make_answer', 'redirect_to_operator'], true)) {
+            return $kind === 'tool';
+        }
+
+        return $this->isValidScope($bot, $templateKey)
+            && (($kind === 'tool') === in_array($templateKey, $this->toolsFor($bot), true));
+    }
+
+    /**
+     * @param  string  $templateKey
+     * @param  string  $kind
+     * @param  string  $body
+     */
+    private function templateBodyError(string $templateKey, string $kind, string $body): ?string
+    {
+        if (trim($body) === '') {
+            return 'Template body is empty';
+        }
+        if ($kind === 'tool') {
+            $decoded = json_decode($body, true);
+            if (! is_array($decoded) || ! is_string($decoded['name'] ?? null) || $decoded['name'] === '') {
+                return 'Tool schema must be JSON with a name';
+            }
+            if ($decoded['name'] !== $templateKey) {
+                return 'Tool schema name must match template key';
+            }
+        }
+        if ($templateKey === 'skill:client_notices' && ! preg_match('/^##\s+[a-z0-9_]+/mi', $body)) {
+            return 'client_notices must contain ## sections';
+        }
+
+        return null;
     }
 
     /**

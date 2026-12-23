@@ -25,27 +25,39 @@ export function isFreeModel(model, freeFlag = null) {
 }
 
 /**
- * @param {unknown} credits tokens/1000 from ol_bot_chats
- * @param {{ model?: string|null, free?: boolean|null }} [opts]
+ * @param {number} value
  * @returns {string}
  */
-export function formatCredits(credits, opts = {}) {
-    const value = Number(credits);
-    if (!Number.isFinite(value)) {
-        return '—';
-    }
-    const model = opts.model || 'bitrix/bitrixgpt-5.5-thinking';
-    const free = isFreeModel(model, opts.free);
-    const tokensM = value / 1000;
-    const paidUsd = tokensM * PAID_BLEND_PER_M;
-    const shown = Math.abs(value - Math.round(value)) < 0.05
+export function formatCreditsAmount(value) {
+    return Math.abs(value - Math.round(value)) < 0.05
         ? String(Math.round(value))
         : value.toFixed(1);
-    const paidShown = paidUsd < 0.01 && paidUsd > 0
-        ? paidUsd.toFixed(3)
-        : paidUsd.toFixed(2);
-    if (free) {
-        return `${shown} · free · $0 · ≈$${paidShown}`;
+}
+
+/**
+ * @param {number} value
+ * @returns {string}
+ */
+export function formatUsdAmount(value) {
+    return value < 0.01 && value > 0 ? value.toFixed(3) : value.toFixed(2);
+}
+
+/**
+ * @param {unknown} credits tokens/1000 from ol_bot_chats
+ * @param {{ model?: string|null, free?: boolean|null }} [opts]
+ * @returns {{ credits: number, creditsShown: string, free: boolean, paidUsd: number, paidShown: string }|null}
+ */
+export function creditsCost(credits, opts = {}) {
+    const value = Number(credits);
+    if (!Number.isFinite(value)) {
+        return null;
     }
-    return `${shown} · paid · ≈$${paidShown}`;
+    const paidUsd = (value / 1000) * PAID_BLEND_PER_M;
+    return {
+        credits: value,
+        creditsShown: formatCreditsAmount(value),
+        free: isFreeModel(opts.model, opts.free),
+        paidUsd,
+        paidShown: formatUsdAmount(paidUsd),
+    };
 }

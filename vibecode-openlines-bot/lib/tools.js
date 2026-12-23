@@ -1,4 +1,4 @@
-import { loadApartments } from './catalog.js';
+import { loadOfferApartments } from './catalog.js';
 import { canReplaceCategory } from './categories.js';
 import {
   classifyBudgetTarget,
@@ -6,23 +6,38 @@ import {
   daysToCheckinFromMoveInDate,
   getPriceToCheck,
   addMonthsToMoveInDate,
+  extractSearchArgs,
+  clientStatedPeriod,
   mergeSearchExcludeIds,
-  normalizeMoveInDate,
+  calendarMoveInDate,
+  upcomingClientMoveInDate,
   periodCoveredByLadder,
   rememberShownCatalogFromText,
-  resolveMoveInDateInput,
+  resolveClientMoveInDate,
   searchApartments,
+  catalogMoveInMissKind,
   unitFitsMoveIn,
+  wantsMoreCatalogOptions,
+  wantsAllCatalogOptions,
+  catalogSearchLimit,
+  budgetPriceForSearch,
+  extractApartmentIdsFromUrl,
+  refreshEmptySearchProbe,
+  emptySearchProbeInstruction,
+  emptySearchHandoffDue,
 } from './searchApartment.js';
 import { bucketEscalateReason } from './analytics.js';
 import {
   activateScenario,
+  applyClientMoveInDate,
   blockApartmentCatalogTools,
   isCatalogUnitConfirmed,
   isPostponedMoveIn,
   isUnitInFocus,
   loadScenarioNames,
   looksLikeNonTarget,
+  looksLikePostponedNotice,
+  looksLikeShortTermNotice,
   resolveApartmentType,
   roomsFromCatalogType,
   scenarioForCategory,
@@ -64,6 +79,7 @@ export function findByUnitNumber(unitNumber, apartments) {
   const needle = String(unitNumber || '').trim().toLowerCase();
   if (!needle || !Array.isArray(apartments)) return null;
   for (const item of apartments) {
+    if (item?.isTest) continue;
     const uid = String(item.uid ?? item.apartmentId ?? '').trim().toLowerCase();
     const unit = String(item.unitNumber || '').trim().toLowerCase();
     const sku = String(item.sku || '').trim().toLowerCase();
@@ -72,11 +88,7 @@ export function findByUnitNumber(unitNumber, apartments) {
     if (sku && sku === needle) return item;
   }
   for (const item of apartments) {
-    const hay = [item.unitNumber, item.sku, item.title, item.uid, item.text]
-      .filter(Boolean)
-      .join(' ')
-      .toLowerCase();
-    if (hay.includes(needle)) return item;
+    if (item?.isTest) continue;
     const m = String(item.title || '').match(/\b(\d+(?:[./-]\d+[a-zA-Z]?)*)\b/);
     if (m && m[1].toLowerCase() === needle) return item;
   }
@@ -87,18 +99,24 @@ export function findByUnitNumber(unitNumber, apartments) {
  * @param {number[]|undefined} types
  * @param {number|null|undefined} [portalId]
  * @param {number|null|undefined} [period] stay length in months
+ * @param {string|null|undefined} [moveInDate]
  * @returns {{ min_price?: number, count?: number, period?: number|null, error?: string }}
  */
-export function getMinPrice(types, portalId = null, period = null) {
-  const apartments = loadApartments(portalId);
+export function getMinPrice(types, portalId = null, period = null, moveInDate = null) {
+  const apartments = loadOfferApartments(portalId);
   let pool = apartments;
   if (Array.isArray(types) && types.length) {
     const wanted = new Set(types.map(Number));
     pool = apartments.filter((item) => wanted.has(roomsFromCatalogType(item.type)));
   }
   const stay = period != null && Number(period) > 0 ? Number(period) : null;
+  const moveIn = calendarMoveInDate(moveInDate) || calendarMoveInDate(new Date().toISOString().slice(0, 10));
+  pool = pool.filter((item) => {
+    const fit = unitFitsMoveIn(item.availableFrom, moveIn);
+    return fit.known && fit.fits === true;
+  });
   const prices = pool
-    .map((item) => getPriceToCheck(convertPriceVariants(item), stay))
+    .map((item) => budgetPriceForSearch(item, stay))
     .filter((n) => Number.isFinite(n) && n > 0);
   if (!prices.length) return { error: 'not_found' };
   return { min_price: Math.min(...prices), count: pool.length, period: stay };
@@ -158,10 +176,8 @@ export function applyCatalogUnitToState(state, found) {
   state.unitLookupStatus = 'found';
   const catalogUnit = String(found.unitNumber || found.sku || '').trim();
   if (catalogUnit) state.unitNumber = catalogUnit;
+  state.extras.unitLookupKey = String(state.unitNumber || '').trim();
   state.extras.unitAvailableFrom = String(found.availableFrom || '');
-  if (found.link && !state.shownLinks.includes(found.link)) {
-    state.shownLinks.push(found.link);
-  }
   const rooms = roomsFromCatalogType(found.type);
   if (rooms != null && !state.types.length) state.types = [rooms];
   if (found.area && !state.area.length) state.area = [String(found.area)];
@@ -178,18 +194,24 @@ export function applyCatalogUnitToState(state, found) {
 export function ensureUnitCatalogLookup(state) {
   const unit = String(state.unitNumber || '').trim();
   if (!unit) return null;
+  const lookedUp = String(state.extras?.unitLookupKey || '').trim();
+  if (lookedUp && lookedUp !== unit) {
+    state.unitLookupStatus = null;
+  }
   if (state.unitLookupStatus === 'found' || state.unitLookupStatus === 'not_found') {
     if (state.unitLookupStatus !== 'found') return null;
-    return findByUnitNumber(unit, loadApartments(catalogPortalId(state)));
+    return findByUnitNumber(unit, loadOfferApartments(catalogPortalId(state)));
   }
-  const apartments = loadApartments(catalogPortalId(state));
+  const apartments = loadOfferApartments(catalogPortalId(state));
   const found = findByUnitNumber(unit, apartments);
   if (!found) {
     if (Array.isArray(apartments) && apartments.length > 0) {
       state.unitLookupStatus = 'not_found';
+      state.extras.unitLookupKey = unit;
     }
     return null;
   }
+  state.extras.unitLookupKey = unit;
   return applyCatalogUnitToState(state, found);
 }
 
@@ -239,12 +261,62 @@ export function buildUnitQuote(state, found) {
 const HANDOFF_NOTICE_RE =
   /подключа|перевед|передаю|менеджер|специалист|оператор|connect(ing)? you|specialist|transfer(ring)? you|manager(?:\s+who)?/i;
 
+/**
+ * Append catalog lines for search hits missing from the client answer.
+ *
+ * @param {string} text
+ * @param {{ lastSearchLinks?: string[], lastSearchApartments?: object[] }} runtime
+ * @returns {string}
+ */
+function appendMissingSearchLinks(text, runtime) {
+  const links = Array.isArray(runtime?.lastSearchLinks) ? runtime.lastSearchLinks : [];
+  const rows = Array.isArray(runtime?.lastSearchApartments) ? runtime.lastSearchApartments : [];
+  if (!links.length) return String(text || '');
+  const answerIds = new Set();
+  const urls = String(text || '').match(/https?:\/\/[^\s)\]]+/g) || [];
+  for (const raw of urls) {
+    for (const id of extractApartmentIdsFromUrl(raw)) answerIds.add(id);
+  }
+  const missingRows = rows.filter((row) => {
+    const link = String(row?.apartment?.link || '').trim();
+    if (!link) return false;
+    const ids = extractApartmentIdsFromUrl(link);
+    if (ids.length) return ids.some((id) => !answerIds.has(id));
+    return !String(text || '').includes(link);
+  });
+  if (!missingRows.length) return String(text || '');
+  const extra = missingRows.map((row, idx) => {
+    const apt = row.apartment || {};
+    const price = apt.priceForPeriod ?? apt.price;
+    const bits = [
+      `${idx + 1}. ${apt.title || 'Option'}: ${apt.link}`,
+      price != null ? `(${price})` : '',
+      apt.availableFrom ? `available ${apt.availableFrom}` : '',
+      apt.comment ? `— ${apt.comment}` : '',
+    ].filter(Boolean);
+    return bits.join(' ');
+  });
+  return `${String(text || '').trim()}\n${extra.join('\n')}`.trim();
+}
+
 const TERMINAL_HANDOFF_OK = new Set([
   'non_target',
   'short_term',
   'ejari',
   'postponed',
 ]);
+
+/**
+ * Classify window ends the day before postponed booking opens.
+ *
+ * @param {string|null|undefined} postponedFromDate
+ * @returns {number|undefined}
+ */
+function classifyMaxDays(postponedFromDate) {
+  const days = daysToCheckinFromMoveInDate(postponedFromDate);
+  if (days == null) return undefined;
+  return Math.max(1, days - 1);
+}
 
 /**
  * Filters are complete enough that search must run before “no options” / handoff.
@@ -261,9 +333,10 @@ export function searchFiltersReady(state) {
   if (blockApartmentCatalogTools(state)) return false;
   if (!(Number(state.budget) > 0)) return false;
   if (!(Number(state.period) > 0)) return false;
+  if (!upcomingClientMoveInDate(state.routingMoveInDate || state.savedMoveInDate)) return false;
   const hasType = Boolean(state.apartmentType)
     || (Array.isArray(state.types) && state.types.length > 0);
-  if (!hasType && !isUnitInFocus(state)) return false;
+  if (!hasType) return false;
   return true;
 }
 
@@ -308,9 +381,6 @@ export function assertHandoffAllowed(state, leaveReason = null, runtime = null) 
 export function handoffSearchGate(state, leaveReason = null) {
   const scenario = state.activeScenario || '';
   const category = state.category || '';
-  if (scenario === 'sharing' || category === 'sharing') {
-    return sharingLeaveGate(state, leaveReason);
-  }
   const lastUser = lastUserUtterance(state);
   if (scenario === 'corporate_accommodation' || category === 'corporate_accommodation') {
     if (wantsOperator(lastUser)) return null;
@@ -343,6 +413,7 @@ export function handoffSearchGate(state, leaveReason = null) {
     };
   }
   if (state.extras?.catalogEmpty) return null;
+  if (emptySearchHandoffDue(state)) return null;
   if (isCatalogUnitConfirmed(state)) {
     if (wantsOperator(lastUser) || wantsBookingHandoff(lastUser)) return null;
     return {
@@ -386,6 +457,8 @@ export function handoffSearchGate(state, leaveReason = null) {
       };
     }
     if (!state.extras?.flexApplied) {
+      const probe = state.extras?.emptySearchProbe;
+      if (!probe?.kind) return null;
       const budgetHint = !(Number(state.budget) > 0)
         ? ' Prefer asking monthly budget if still unknown.'
         : '';
@@ -394,7 +467,7 @@ export function handoffSearchGate(state, leaveReason = null) {
         blocked: true,
         error: 'flex_required',
         agentInstruction:
-          `No more options with current filters after excludes.${budgetHint} Ask ONE flex (budget OR area OR type OR move-in), wait for the answer, then call search_apartments again. Do not leave_chat yet.`,
+          `${emptySearchProbeInstruction(probe, { shown: true })}${budgetHint} Do not leave_chat yet.`,
       };
     }
     if (!state.extras?.searchedAfterFlex) {
@@ -423,12 +496,14 @@ export function handoffSearchGate(state, leaveReason = null) {
 
   if (state.extras?.lastSearchNotFound) {
     if (!state.extras?.flexApplied) {
+      const probe = state.extras?.emptySearchProbe;
+      if (!probe?.kind) return null;
       return {
         ok: false,
         blocked: true,
         error: 'flex_required',
         agentInstruction:
-          'Do not hand off yet. After the empty search ask ONE flex (budget OR area OR type OR move-in), wait for the answer, then call search_apartments again.',
+          `Do not hand off yet. ${emptySearchProbeInstruction(probe)} Wait for the answer, then call search_apartments again.`,
       };
     }
     if (attempts < 2 || !state.extras?.searchedAfterFlex) {
@@ -459,13 +534,42 @@ export async function executeTool(state, name, args, runtime) {
   if (name === 'search_apartments') {
     const blocked = blockApartmentCatalogTools(state);
     if (blocked) return { ...blocked };
+    if (isCatalogUnitConfirmed(state)) {
+      return {
+        ok: false,
+        error: 'unit_in_focus',
+        agentInstruction:
+          'Catalog unit already confirmed. Quote that unit with availableFrom + priceVariants. Do not search_apartments while the unit is found. If it does not fit the date/period, say so and ask whether they can move on a fitting date.',
+      };
+    }
     const priceArg = a.price != null && Number(a.price) > 0 ? Number(a.price) : Number(state.budget);
-    if (!(priceArg > 0) && !isUnitInFocus(state) && !isCatalogUnitConfirmed(state)) {
+    if (!(priceArg > 0)) {
       return {
         ok: false,
         error: 'budget_required',
         agentInstruction:
           'Ask monthly budget (ask_budget) before search_apartments. Do not invent a budget. Qualification order: move_in → period → type → budget → search.',
+      };
+    }
+    if (!upcomingClientMoveInDate(state.routingMoveInDate || state.savedMoveInDate)) {
+      return {
+        ok: false,
+        error: 'move_in_required',
+        agentInstruction:
+          'Ask the exact move-in day (ask_move_in) before search_apartments. A vague month without a day is not a date.',
+      };
+    }
+    const hasType = Boolean(state.apartmentType)
+      || (Array.isArray(state.types) && state.types.length > 0)
+      || state.activeScenario === 'sharing'
+      || state.category === 'sharing'
+      || state.activeScenario === 'private_apartment';
+    if (!hasType) {
+      return {
+        ok: false,
+        error: 'type_required',
+        agentInstruction:
+          'Ask apartment type (ask_type) before search_apartments. Do not search the mixed catalog without a type.',
       };
     }
     if (
@@ -480,38 +584,102 @@ export async function executeTool(state, name, args, runtime) {
           'Ask what does not fit in the last option (area, price, type, or something else) before searching again.',
       };
     }
-    if (Array.isArray(a.types) && a.types.length) {
+    const typeLocked = Boolean(state.apartmentType)
+      || (Array.isArray(state.types) && state.types.length > 0)
+      || state.activeScenario === 'sharing'
+      || state.category === 'sharing'
+      || state.activeScenario === 'private_apartment';
+    if (typeLocked && Array.isArray(a.types) && a.types.length) {
       state.types = a.types.map(Number);
+    } else if (!typeLocked) {
+      state.types = [];
     }
-    if (a.period != null && Number(a.period) > 0) state.period = Number(a.period);
+    const statedPeriod = clientStatedPeriod(
+      state.transcript,
+      Number(state.extras?.botDbId) || null,
+      portalId,
+    );
+    if (statedPeriod != null) state.period = statedPeriod;
     if (a.price != null && Number(a.price) > 0) state.budget = Number(a.price);
-    if (a.move_in_date) {
-      const normalized = normalizeMoveInDate(a.move_in_date);
-      if (normalized) state.routingMoveInDate = normalized;
+    const lastUser = lastUserUtterance(state);
+    const extracted = extractSearchArgs(
+      lastUser,
+      Number(state.extras?.botDbId) || null,
+      portalId,
+    );
+    const moveIn = resolveClientMoveInDate(
+      state,
+      lastUser,
+      a.move_in_date,
+      Number(state.extras?.botDbId) || null,
+      portalId,
+    );
+    if (moveIn) {
+      state.routingMoveInDate = moveIn;
+      if (!state.savedMoveInDate) {
+        state.savedMoveInDate = moveIn;
+      }
+      const days = daysToCheckinFromMoveInDate(moveIn);
+      if (days != null) state.extras.days_to_checkin = days;
+      else state.extras.days_to_checkin = null;
     }
-    if (Array.isArray(a.area) && a.area.length) state.area = a.area.map(String);
+    const dropArea = (
+      (extracted.areaFlexible || state.extras?.areaFlexible)
+      && !(extracted.area || []).length
+    ) || (
+      (wantsMoreCatalogOptions(lastUser) || wantsAllCatalogOptions(lastUser))
+      && !(extracted.area || []).length
+      && Boolean(state.extras?.lastSearchNotFound)
+    );
+    if (dropArea) {
+      state.area = [];
+    } else if (Array.isArray(a.area) && a.area.length) {
+      state.area = a.area.map(String);
+    } else if (Array.isArray(extracted.area) && extracted.area.length) {
+      state.area = extracted.area.map(String);
+    }
     const exclude = mergeSearchExcludeIds(state, a);
     state.excludeIds = exclude;
-    const moveIn = normalizeMoveInDate(a.move_in_date || state.routingMoveInDate);
-    if (moveIn) state.routingMoveInDate = moveIn;
     if (state.extras?.flexApplied) state.extras.searchedAfterFlex = true;
-    const searchTypes = coerceTypesForApartmentIntent(state, a.types || state.types);
-    if (searchTypes.length) state.types = searchTypes;
-    const catalog = loadApartments(portalId);
+    const searchTypes = coerceTypesForApartmentIntent(
+      state,
+      typeLocked ? (a.types || state.types) : [],
+    );
+    if (typeLocked && searchTypes.length) state.types = searchTypes;
+    const catalog = loadOfferApartments(portalId);
     const searchArgs = {
-      area: a.area || state.area,
+      area: dropArea ? [] : (state.area || []),
       price: a.price ?? state.budget,
       types: searchTypes,
-      period: a.period ?? state.period,
+      period: statedPeriod ?? state.period,
       exclude_ids: exclude,
       exclude_links: state.shownLinks || [],
       move_in_date: moveIn || state.routingMoveInDate,
+      maxResults: catalogSearchLimit(state.transcript, lastUser),
+      nextBatch: (state.shownLinks || []).length > 0,
     };
     let result = searchApartments(searchArgs, catalog);
     const wantedMoveIn = moveIn || state.routingMoveInDate || state.savedMoveInDate || null;
+    const dateMissKind = (
+      result.error === 'not_found'
+      && wantedMoveIn
+      && !isPostponedMoveIn(wantedMoveIn, state.extras?.postponedFromDate)
+    )
+      ? catalogMoveInMissKind(searchArgs, catalog, wantedMoveIn)
+      : null;
+    const datedInventory = wantedMoveIn
+      ? searchApartments({
+        ...searchArgs,
+        exclude_ids: [],
+        exclude_links: [],
+      }, catalog)
+      : null;
+    const dateFlexAllowed = !(datedInventory?.apartments || []).length;
     if (
       result.error === 'not_found'
       && wantedMoveIn
+      && dateFlexAllowed
+      && (dateMissKind === 'before_available' || dateMissKind === 'mixed')
       && !isPostponedMoveIn(wantedMoveIn, state.extras?.postponedFromDate)
     ) {
       const plusMonth = addMonthsToMoveInDate(wantedMoveIn, 1);
@@ -539,26 +707,65 @@ export async function executeTool(state, name, args, runtime) {
         }
       }
     }
+    const requestedArea = Array.isArray(searchArgs.area) ? searchArgs.area.filter(Boolean) : [];
+    if (result.error === 'not_found' && requestedArea.length) {
+      const island = searchApartments({
+        ...searchArgs,
+        area: [],
+        nextBatch: Boolean(searchArgs.nextBatch) || (state.shownLinks || []).length > 0,
+      }, catalog);
+      if (island.apartments?.length) {
+        const n = island.apartments.length;
+        island.count = n;
+        island.areaRelaxed = true;
+        island.requestedArea = requestedArea;
+        island.agentInstruction = [
+          `No options in ${requestedArea.join(', ')} for the current filters.`,
+          `Auto-searched other districts: N=${n} option(s).`,
+          'Tell the client clearly that the named district has no free options, then offer these options from other districts.',
+          'Each option MUST include link + availableFrom + price. Say how any over-budget alternative differs.',
+          isWholeApartmentIntent(state)
+            ? 'Keep apartment types only — do not offer Single/Ensuite/sharing.'
+            : '',
+        ].filter(Boolean).join(' ');
+        result = island;
+        state.area = [];
+        state.extras.areaFlexible = true;
+        state.extras.oobAreaDropped = true;
+      }
+    }
     state.searchAttempts = (Number(state.searchAttempts) || 0) + 1;
     if (result.emptyCatalog) state.extras.catalogEmpty = true;
     const currency = String(state.extras?.currency || '').trim();
     if (currency) result.currency = currency;
     if (result.apartments) {
       state.extras.lastSearchNotFound = false;
+      state.extras.lastSearchDateMiss = null;
+      state.extras.emptySearchProbe = null;
+      state.extras.emptySearchMisses = 0;
       state.extras.offerFeedbackDone = false;
       state.extras.awaitingOfferFeedback = false;
       state.extras.lastOfferRejected = false;
       if (result.dateFlexPlusMonth) state.extras.flexApplied = true;
+      if (Number(statedPeriod ?? state.period) > 0) state.extras.oobStayConsidered = true;
       runtime.lastSearchCount = result.apartments.length;
       runtime.searchedThisTurn = true;
+      runtime.lastSearchApartments = result.apartments;
+      runtime.lastSearchLinks = result.apartments
+        .map((row) => String(row.apartment?.link || '').trim())
+        .filter(Boolean);
       const n = result.apartments.length;
       result.count = n;
-      if (!result.agentInstruction) {
-        result.agentInstruction = [
-          `N=${n} option(s). Every option in make_answer MUST include its link.`,
-          n === 1 ? 'Do not say several/a few options — there is exactly one.' : '',
-        ].filter(Boolean).join(' ');
-      }
+      const hasAlt = result.apartments.some((row) => row.apartment?.comment);
+      if (hasAlt) state.extras.oobBudgetFlexSearched = true;
+      result.agentInstruction = [
+        `N=${n} option(s). make_answer MUST list every returned option and include each link.`,
+        n === 1 ? 'Do not say several/a few options — there is exactly one.' : '',
+        result.agentInstruction || '',
+        hasAlt
+          ? 'Say how each alternative differs (price above budget or other district).'
+          : '',
+      ].filter(Boolean).join(' ');
       const sharingMulti = (state.activeScenario === 'sharing' || state.category === 'sharing')
         && state.residents
         && state.residents !== 'alone';
@@ -573,41 +780,69 @@ export async function executeTool(state, name, args, runtime) {
       }
       for (const row of result.apartments) {
         if (currency && row.apartment) row.apartment.currency = currency;
-        const id = Number(row.apartment?.apartmentId);
-        if (Number.isFinite(id) && !state.excludeIds.includes(id)) state.excludeIds.push(id);
-        if (row.apartment?.link && !state.shownLinks.includes(row.apartment.link)) {
-          state.shownLinks.push(row.apartment.link);
-        }
       }
       if ((state.types || []).some((t) => Number(t) === 0) && n > 0) {
         state.extras.oobStudioOffered = true;
       }
     } else if (result.error === 'not_found') {
       state.extras.lastSearchNotFound = true;
+      state.extras.lastSearchDateMiss = dateMissKind;
       runtime.lastSearchCount = 0;
+      runtime.lastSearchLinks = [];
+      runtime.lastSearchApartments = [];
+      state.extras.oobBudgetFlexSearched = true;
+      if (!(state.area || []).length) state.extras.oobAreaDropped = true;
+      if (Number(state.period) > 0) state.extras.oobStayConsidered = true;
       if ((state.types || []).some((t) => Number(t) === 0)) {
         state.extras.oobStudioOffered = true;
       }
       const moveInDate = state.routingMoveInDate || state.savedMoveInDate;
       if (isPostponedMoveIn(moveInDate, state.extras?.postponedFromDate)) {
+        state.extras.emptySearchProbe = null;
+        state.extras.emptySearchMisses = 0;
         result.agentInstruction = state.unitLookupStatus === 'not_found' && state.unitNumber
           ? `Unit ${state.unitNumber} unavailable and move-in is after postponed threshold. Do not ask budget flex. Tell unit unavailable; booking opens 2–3 weeks before move-in; ask if they can move earlier or share catalogUrl. Do not activate postponed.`
           : 'Move-in is after postponed threshold — search for that date is empty. Ask if they can move earlier (before postponed_from_date) or share catalog for browsing. Do not lead with budget flex.';
       } else {
         const apartmentOnly = isWholeApartmentIntent(state);
-        const fromSearch = String(result.agentInstruction || '').trim();
-        const apartmentNote = apartmentOnly
-          ? 'Client wants a whole apartment — do NOT suggest room/sharing. Flex among area, move-in date, apartment type (studio–3BR), or budget — keep apartment.'
-          : '';
+        const namedAreaMissed = requestedArea.length > 0;
+        const probe = refreshEmptySearchProbe(state, catalog, {
+          searchArgs: {
+            ...searchArgs,
+            area: namedAreaMissed ? [] : searchArgs.area,
+          },
+          dateMissKind,
+          dropArea: namedAreaMissed || Boolean(state.extras?.areaFlexible),
+        });
+        state.extras.emptySearchMisses = (Number(state.extras.emptySearchMisses) || 0) + 1;
         const plusTried = wantedMoveIn ? addMonthsToMoveInDate(wantedMoveIn, 1) : null;
-        result.agentInstruction = [
-          wantedMoveIn && plusTried
+        const missLead = dateMissKind === 'after_max_window'
+          ? `No options fit move-in ${wantedMoveIn}: matching units are only bookable inside the 14-day window.`
+          : (wantedMoveIn && plusTried && dateFlexAllowed && (dateMissKind === 'before_available' || dateMissKind === 'mixed')
             ? `No options for move-in ${wantedMoveIn}, and none for +1 month (${plusTried}) either.`
-            : fromSearch || 'No matches for current filters.',
-          'In make_answer first state clearly that nothing matched for their date (and +1 month retry), then ask ONE flex only.',
-          apartmentNote || 'Flex among budget OR area OR type OR move-in.',
-          'Hand off only after a second search still fails.',
-        ].filter(Boolean).join(' ');
+            : 'No matches for current filters.');
+        if (emptySearchHandoffDue(state)) {
+          state.extras.emptySearchProbe = { kind: null };
+          result.emptySearchProbe = state.extras.emptySearchProbe;
+          result.agentInstruction = [
+            missLead,
+            emptySearchProbeInstruction(state.extras.emptySearchProbe, {
+              shown: (state.shownLinks || []).length > 0,
+              apartmentOnly,
+              wantedMoveIn,
+            }),
+          ].filter(Boolean).join(' ');
+        } else {
+          result.emptySearchProbe = probe;
+          result.agentInstruction = [
+            missLead,
+            emptySearchProbeInstruction(probe, {
+              shown: (state.shownLinks || []).length > 0,
+              apartmentOnly,
+              wantedMoveIn,
+            }),
+          ].filter(Boolean).join(' ');
+        }
       }
     }
     return result;
@@ -616,12 +851,32 @@ export async function executeTool(state, name, args, runtime) {
   if (name === 'get_min_price') {
     const blocked = blockApartmentCatalogTools(state);
     if (blocked) return { ...blocked };
-    const period = a.period != null ? Number(a.period) : state.period;
+    const statedPeriod = clientStatedPeriod(
+      state.transcript,
+      Number(state.extras?.botDbId) || null,
+      portalId,
+    );
+    if (statedPeriod != null) state.period = statedPeriod;
+    const period = statedPeriod ?? state.period;
     const types = coerceTypesForApartmentIntent(
       state,
       Array.isArray(a.types) && a.types.length ? a.types.map(Number) : state.types,
     );
-    const result = getMinPrice(types, portalId, period);
+    const moveIn = upcomingClientMoveInDate(state.savedMoveInDate || state.routingMoveInDate);
+    if (!moveIn) {
+      return {
+        ok: false,
+        error: 'move_in_required',
+        agentInstruction:
+          'Ask the exact move-in day before get_min_price. Do not quote a catalog floor from units that are not free on the client date.',
+      };
+    }
+    const result = getMinPrice(
+      types,
+      portalId,
+      period,
+      moveIn,
+    );
     if (result.min_price != null) {
       state.extras.oobMinQuoted = true;
       state.extras.lastMinPrice = result.min_price;
@@ -638,7 +893,7 @@ export async function executeTool(state, name, args, runtime) {
   if (name === 'get_apartment_by_unit_number') {
     const unit = String(a.unitNumber || '').trim();
     state.unitNumber = unit || state.unitNumber;
-    const found = applyCatalogUnitToState(state, findByUnitNumber(unit, loadApartments(portalId)));
+    const found = applyCatalogUnitToState(state, findByUnitNumber(unit, loadOfferApartments(portalId)));
     if (!found) {
       const known = [];
       if (Number(state.budget) > 0) known.push(`budget=${state.budget}`);
@@ -659,7 +914,12 @@ export async function executeTool(state, name, args, runtime) {
         ].join(' '),
       };
     }
-    if (a.period != null && Number(a.period) > 0) state.period = Number(a.period);
+    const statedPeriod = clientStatedPeriod(
+      state.transcript,
+      Number(state.extras?.botDbId) || null,
+      portalId,
+    );
+    if (statedPeriod != null) state.period = statedPeriod;
     const quote = buildUnitQuote(state, found);
     const currency = quote.currency || '';
     const ladderText = (found.priceVariants || [])
@@ -709,28 +969,49 @@ export async function executeTool(state, name, args, runtime) {
   }
 
   if (name === 'classify_budget_target') {
-    if (state.category && state.category !== 'no_information') {
+    const price = Number(a.price ?? a.budget);
+    const lastUser = lastUserUtterance(state);
+    const moveIn = resolveClientMoveInDate(
+      state,
+      lastUser,
+      a.move_in_date,
+      Number(state.extras?.botDbId) || null,
+      portalId,
+    );
+    if (moveIn) {
+      state.routingMoveInDate = moveIn;
+      const days = daysToCheckinFromMoveInDate(moveIn);
+      if (days != null) state.extras.days_to_checkin = days;
+      else state.extras.days_to_checkin = null;
+    }
+    if (Number.isFinite(price) && price > 0) state.budget = price;
+    const result = classifyBudgetTarget({
+      price,
+      types: coerceTypesForApartmentIntent(
+        state,
+        Array.isArray(a.types) && a.types.length ? a.types.map(Number) : state.types,
+      ),
+      area: a.area || state.area,
+      period: clientStatedPeriod(
+        state.transcript,
+        Number(state.extras?.botDbId) || null,
+        portalId,
+      ) ?? state.period,
+      days_to_checkin: state.extras.days_to_checkin,
+      move_in_date: state.savedMoveInDate || state.routingMoveInDate,
+      maxDays: classifyMaxDays(state.extras?.postponedFromDate),
+    }, loadOfferApartments(portalId));
+    if (
+      state.category
+      && state.category !== 'no_information'
+      && result.category !== 'out_of_budget'
+    ) {
       return {
         skipped: true,
         category: state.category,
         agentInstruction: 'category already set; do not re-qualify this turn',
       };
     }
-    const price = Number(a.price ?? a.budget);
-    if (a.move_in_date) {
-      const normalized = normalizeMoveInDate(a.move_in_date);
-      if (normalized) state.routingMoveInDate = normalized;
-    }
-    if (Number.isFinite(price) && price > 0) state.budget = price;
-    const result = classifyBudgetTarget({
-      price,
-      types: a.types || state.types,
-      area: a.area || state.area,
-      period: a.period ?? state.period,
-      days_to_checkin: a.days_to_checkin ?? state.extras.days_to_checkin,
-      exclude_ids: state.excludeIds,
-      move_in_date: state.routingMoveInDate,
-    }, loadApartments(portalId));
     if (result.category && canReplaceCategory(state.category, result.category)) {
       state.category = result.category;
       const mapped = scenarioForCategory(result.category);
@@ -771,22 +1052,25 @@ export async function executeTool(state, name, args, runtime) {
     }
     if (state.extras?.days_to_checkin == null) {
       const fromDate = daysToCheckinFromMoveInDate(
-        state.routingMoveInDate || state.savedMoveInDate || a.move_in_date,
+        state.routingMoveInDate || state.savedMoveInDate,
       );
       if (fromDate != null) {
         state.extras.days_to_checkin = fromDate;
       }
     }
     if (a.budget != null && Number(a.budget) > 0) state.budget = Number(a.budget);
-    if (a.period != null) state.period = Number(a.period);
+    const statedPeriod = clientStatedPeriod(
+      state.transcript,
+      Number(state.extras?.botDbId) || null,
+      portalId,
+    );
+    if (statedPeriod != null) state.period = statedPeriod;
     const days = state.extras?.days_to_checkin;
     const budget = Number(state.budget);
     const periodVal = Number(state.period);
     const shortStay = Number.isFinite(periodVal) && periodVal > 0 && periodVal < 1
       && !state.extras?.shortTermAccepted;
-    const hasMoveIn = Boolean(
-      state.routingMoveInDate || state.savedMoveInDate || a.move_in_date,
-    );
+    const hasMoveIn = Boolean(state.routingMoveInDate || state.savedMoveInDate);
     const hasBudget = Number.isFinite(budget) && budget > 0;
     const hasPeriodLong = Number.isFinite(periodVal) && periodVal >= 1;
     if (category === 'target' && !(hasMoveIn && hasBudget && hasPeriodLong)) {
@@ -829,17 +1113,21 @@ export async function executeTool(state, name, args, runtime) {
       && budget > 0
       && days != null
       && Number(days) <= 1
-      && !['sharing', 'short_term', 'ejari', 'non_target', 'postponed'].includes(category)
+      && !['short_term', 'ejari', 'non_target', 'postponed'].includes(category)
     ) {
       const classified = classifyBudgetTarget({
         price: budget,
-        types: Array.isArray(a.types) && a.types.length ? a.types.map(Number) : state.types,
+        types: coerceTypesForApartmentIntent(
+          state,
+          Array.isArray(a.types) && a.types.length ? a.types.map(Number) : state.types,
+        ),
         area: Array.isArray(a.area) ? a.area : state.area,
         period: periodVal,
         days_to_checkin: Number(days),
         move_in_date: state.routingMoveInDate || state.savedMoveInDate,
         exclude_ids: state.excludeIds,
-      }, loadApartments(portalId));
+        maxDays: classifyMaxDays(state.extras?.postponedFromDate),
+      }, loadOfferApartments(portalId));
       if (classified.category === 'out_of_budget') {
         category = 'out_of_budget';
         overrides.push(`classify_budget_target → out_of_budget (days=${days}, budget=${budget})`);
@@ -847,6 +1135,13 @@ export async function executeTool(state, name, args, runtime) {
         category = 'supertarget';
         overrides.push(`classify_budget_target → supertarget (days=${days}, budget=${budget})`);
       }
+    }
+    if (
+      category === 'supertarget'
+      && (days == null || Number(days) > 1)
+    ) {
+      category = hasMoveIn && hasBudget && hasPeriodLong ? 'target' : (prevCategory || 'no_information');
+      overrides.push(`supertarget only for today/tomorrow (days=${days})`);
     }
     if (state.extras?.tenantIssue && category !== 'non_target') {
       return {
@@ -856,9 +1151,6 @@ export async function executeTool(state, name, args, runtime) {
         agentInstruction:
           'Current tenant / maintenance case. Keep non_target. Acknowledge the issue and leave_chat / connect a specialist — do not re-qualify into rental categories.',
       };
-    }
-    if (Array.isArray(a.types) && a.types.length) {
-      state.types = a.types.map(Number);
     }
     if (
       isUnitInFocus(state)
@@ -902,9 +1194,19 @@ export async function executeTool(state, name, args, runtime) {
       );
     }
     if (category === 'sharing' && !state.apartmentType) state.apartmentType = 'room';
-    if (a.move_in_date) {
-      const normalized = normalizeMoveInDate(a.move_in_date);
-      if (normalized) state.routingMoveInDate = normalized;
+    const qualifyMoveIn = resolveClientMoveInDate(
+      state,
+      lastUser,
+      a.move_in_date,
+      Number(state.extras?.botDbId) || null,
+      portalId,
+    );
+    if (qualifyMoveIn) {
+      state.routingMoveInDate = qualifyMoveIn;
+      if (!state.savedMoveInDate) state.savedMoveInDate = qualifyMoveIn;
+      const days = daysToCheckinFromMoveInDate(qualifyMoveIn);
+      if (days != null) state.extras.days_to_checkin = days;
+      else state.extras.days_to_checkin = null;
     }
     if (Array.isArray(a.area)) state.area = a.area.map(String);
     if (!state.apartmentType) state.apartmentType = resolveApartmentType(state);
@@ -913,7 +1215,6 @@ export async function executeTool(state, name, args, runtime) {
       if (hit) buildUnitQuote(state, hit);
     }
     state.extras.lastQualifyReason = a.reason || '';
-    if (a.dealId) state.dealId = String(a.dealId);
     if (a.contactId) state.contactId = String(a.contactId);
     let crm = { ok: true, stub: !crmWritesAllowed(state), sandbox: Boolean(state.extras?.sandbox) };
     try {
@@ -1022,7 +1323,6 @@ export async function executeTool(state, name, args, runtime) {
     state.extras.botChatStatus = status;
     if (status === 'connected') state.statusConnected = true;
     if (status === 'disconnected') state.statusConnected = false;
-    if (a.dealId) state.dealId = String(a.dealId);
     if (a.contactId) state.contactId = String(a.contactId);
     let crm = { ok: true, stub: !crmWritesAllowed(state), sandbox: Boolean(state.extras?.sandbox) };
     try {
@@ -1043,18 +1343,20 @@ export async function executeTool(state, name, args, runtime) {
   }
 
   if (name === 'set_move_in_date') {
-    if (a.dealId) state.dealId = String(a.dealId);
     if (a.contactId) state.contactId = String(a.contactId);
-    const resolvedMoveIn = resolveMoveInDateInput(a.move_in_date, {
-      daysToCheckin: state.extras?.days_to_checkin,
-    });
+    const resolvedMoveIn = resolveClientMoveInDate(
+      state,
+      lastUserUtterance(state),
+      null,
+      Number(state.extras?.botDbId) || null,
+      portalId,
+    );
     if (!state.dealId && !crmWritesAllowed(state) && !a.contactId && !state.contactId) {
       if (state.extras?.sandbox) {
         if (!resolvedMoveIn) {
           return { ok: false, error: 'invalid_move_in_date', move_in_date: String(a.move_in_date || '') };
         }
-        state.savedMoveInDate = resolvedMoveIn;
-        state.routingMoveInDate = resolvedMoveIn;
+        applyClientMoveInDate(state, resolvedMoveIn);
         if (isCatalogUnitConfirmed(state)) {
           const hit = ensureUnitCatalogLookup(state);
           if (hit) buildUnitQuote(state, hit);
@@ -1073,8 +1375,7 @@ export async function executeTool(state, name, args, runtime) {
     if (!resolvedMoveIn) {
       return { ok: false, error: 'invalid_move_in_date', move_in_date: String(a.move_in_date || '') };
     }
-    state.savedMoveInDate = resolvedMoveIn;
-    state.routingMoveInDate = resolvedMoveIn;
+    applyClientMoveInDate(state, resolvedMoveIn);
     if (isCatalogUnitConfirmed(state)) {
       const hit = ensureUnitCatalogLookup(state);
       if (hit) buildUnitQuote(state, hit);
@@ -1099,16 +1400,8 @@ export async function executeTool(state, name, args, runtime) {
 
   if (name === 'leave_chat') {
     // CRM enums come from enrichStateForLeave — do not take stay/type/planning/residents from model args.
-    if (a.budget != null) state.budget = Number(a.budget);
-    if (a.dealId) state.dealId = String(a.dealId);
     if (a.contactId) state.contactId = String(a.contactId);
-    if (a.move_in_date) {
-      const normalized = normalizeMoveInDate(a.move_in_date);
-      if (normalized) {
-        state.savedMoveInDate = normalized;
-        state.routingMoveInDate = normalized;
-      }
-    } else if (state.routingMoveInDate && !state.savedMoveInDate) {
+    if (state.routingMoveInDate && !state.savedMoveInDate) {
       state.savedMoveInDate = state.routingMoveInDate;
     }
 
@@ -1178,7 +1471,11 @@ export async function executeTool(state, name, args, runtime) {
       const gated = assertHandoffAllowed(state, null, runtime);
       if (gated) return { ...gated };
     }
-    const guarded = guardMakeAnswer(state, text, runtime);
+    let guarded = guardMakeAnswer(state, text, runtime);
+    if (!guarded.ok && guarded.error === 'links_required') {
+      const patched = appendMissingSearchLinks(text, runtime);
+      guarded = guardMakeAnswer(state, patched, runtime);
+    }
     if (!guarded.ok) return { ...guarded };
     // One client bubble per turn — last make_answer wins (stops duplicate spam).
     if (guarded.text) {
@@ -1187,16 +1484,14 @@ export async function executeTool(state, name, args, runtime) {
       if (
         state.activeScenario === 'short_term'
         || state.category === 'short_term'
-        || /(?:минимальн\p{L}*\s+срок|minimum\s+stay|30\s*days|от\s*30)/iu.test(guarded.text)
+        || looksLikeShortTermNotice(guarded.text)
       ) {
         state.extras.shortTermNoticeSent = true;
       }
       if (
         state.activeScenario === 'postponed'
         || state.category === 'postponed'
-        || /бронирован\p{L}*\s+становится\s+доступн|booking becomes available|можете ли заехать раньше|can you move in before/iu.test(
-          guarded.text,
-        )
+        || looksLikePostponedNotice(guarded.text)
       ) {
         state.extras.postponedNoticeSent = true;
       }

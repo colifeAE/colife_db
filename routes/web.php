@@ -144,15 +144,26 @@ Route::middleware([RedirectLocalhost::class])->group(function () {
             Route::post('/templates/scope-tools', [OlBotTemplateController::class, 'syncTools'])->name('templates.scope-tools');
             Route::post('/templates/model', [OlBotTemplateController::class, 'updateModel'])->name('templates.model');
             Route::post('/templates/{version}/activate', [OlBotTemplateController::class, 'activate'])->whereNumber('version')->name('templates.activate');
-            Route::post('/sandbox/turn', [OlBotSandboxController::class, 'turn'])->name('sandbox.turn');
-            Route::post('/sandbox/pull', [OlBotSandboxController::class, 'pull'])->name('sandbox.pull');
-            Route::post('/sandbox/flush', [OlBotSandboxController::class, 'flush'])->name('sandbox.flush');
-            Route::post('/sandbox/reset', [OlBotSandboxController::class, 'reset'])->name('sandbox.reset');
+            Route::post('/sandbox/turn', [OlBotSandboxController::class, 'turn'])
+                ->middleware('throttle:30,1')
+                ->name('sandbox.turn');
+            Route::post('/sandbox/pull', [OlBotSandboxController::class, 'pull'])
+                ->middleware('throttle:60,1')
+                ->name('sandbox.pull');
+            Route::post('/sandbox/flush', [OlBotSandboxController::class, 'flush'])
+                ->middleware('throttle:30,1')
+                ->name('sandbox.flush');
+            Route::post('/sandbox/reset', [OlBotSandboxController::class, 'reset'])
+                ->middleware('throttle:30,1')
+                ->name('sandbox.reset');
+        });
+
+        Route::middleware(['permission:ol-bot.analytics'])->group(function (): void {
+            Route::get('/analytics/chats/{chatId}', [OlBotAnalyticsController::class, 'show'])->name('analytics.chat');
         });
 
         Route::middleware(['permission:ol-bot.analytics|ol-bot.catalog'])->group(function (): void {
             Route::get('/analytics', [OlBotAnalyticsController::class, 'index'])->name('analytics');
-            Route::get('/analytics/chats/{chatId}', [OlBotAnalyticsController::class, 'show'])->name('analytics.chat');
         });
     });
 });

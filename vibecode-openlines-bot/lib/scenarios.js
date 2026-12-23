@@ -1,9 +1,10 @@
 import { canReplaceCategory } from './categories.js';
-import { loadApartments } from './catalog.js';
+import { loadOfferApartments } from './catalog.js';
 import { getBotSettingJson } from './settings.js';
 import {
   APARTMENT_TYPE_CODES,
   apartmentTypeFromRooms,
+  coerceTypesForApartmentIntent,
   roomsFromCatalogType,
 } from './types.js';
 import { hasOfferRejectReason, localizeReplyTypeLabels, looksLikeOfferReject } from './reply.js';
@@ -11,9 +12,13 @@ import {
   classifyBudgetTarget,
   daysToCheckinFromMoveInDate,
   extractApartmentIdsFromUrl,
-  extractDaysToCheckin,
+  upcomingClientMoveInDate,
   extractSearchArgs,
+  wantsMoreCatalogOptions,
   parseIsoDate,
+  applyEmptySearchProbe,
+  refreshEmptySearchProbe,
+  emptySearchHandoffDue,
 } from './searchApartment.js';
 
 /**
@@ -258,6 +263,20 @@ export function isPostponedMoveIn(ddMmYyyy, postponedFromDate = null) {
 }
 
 /**
+ * Client asked for both a whole apartment and a room.
+ *
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function looksLikeBothApartmentAndRoom(text) {
+  const t = String(text || '');
+  const hasApartment = /(?:^|[^\p{L}\p{N}])(?:квартир\p{L}*|апартамент\p{L}*|apartments?|flats?)(?=[^\p{L}\p{N}]|$)/iu.test(t);
+  const hasRoom = /(?:^|[^\p{L}\p{N}])(?:rooms?|комнат[аыуе])(?=[^\p{L}\p{N}]|$)/iu.test(t);
+  if (!hasApartment || !hasRoom) return false;
+  return /(?:\bboth\b|\band\b|\bor\b|\btoo\b|оба|обе|\bили\b)/iu.test(t);
+}
+
+/**
  * Whole apartment / flat (not sharing room).
  *
  * @param {string} text
@@ -265,9 +284,10 @@ export function isPostponedMoveIn(ddMmYyyy, postponedFromDate = null) {
  */
 export function looksLikeWholeApartment(text) {
   const t = String(text || '');
+  if (looksLikeBothApartmentAndRoom(t)) return true;
   if (looksLikeRoomRequest(t)) return false;
   return (
-    /(?:^|[^\p{L}\p{N}])(?:квартир\p{L}*|апартамент\p{L}*|apartments?|flats?|whole\s+apartment|private\s+apartment|отдельн\p{L}*\s+квартир\p{L}*)(?=[^\p{L}\p{N}]|$)/iu.test(
+    /(?:^|[^\p{L}\p{N}])(?:квартир\p{L}*|апартамент\p{L}*|apartments?|flats?|whole\s+apartment|private\s+apartment|отдельн\p{L}*\s+квартир\p{L}*|studio|[1-3]\s*-?\s*br|[1-3]\s*-?\s*bedrooms?)(?=[^\p{L}\p{N}]|$)/iu.test(
       t,
     )
   );
@@ -275,6 +295,7 @@ export function looksLikeWholeApartment(text) {
 
 export function looksLikeRoomRequest(text) {
   const t = String(text || '');
+  if (looksLikeBothApartmentAndRoom(t)) return false;
   // Whole apartments stay off sharing; Single/Ensuite/room → sharing catalog search.
   if (
     /(?:^|[^\p{L}\p{N}])(?:studio|[1-3]\s*-?\s*br|[1-3]\s*-?\s*bedrooms?|bedroom\s*apartment|квартир\p{L}*)(?=[^\p{L}\p{N}]|$)/iu.test(
@@ -304,18 +325,8 @@ export function looksLikeShortTerm(text) {
     || /(?:^|[^\p{L}\p{N}])меньше\s+месяца(?=[^\p{L}\p{N}]|$)/iu.test(t)
     || /(?:^|[^\p{L}\p{N}])(?:for|на|сроком)\s*([1-9]|[12]\d)\s*(?:days?|дн(?:я|ей|ень)?|weeks?|недел\p{L}*)(?=[^\p{L}\p{N}]|$)/iu.test(t)
     || /(?:^|[^\p{L}\p{N}])([1-9]|[12]\d)\s*(?:days?|дн(?:я|ей|ень)?|weeks?|недел\p{L}*)\s*(?:rental|stay|аренд|прожив)/iu.test(t)
+    || /住兩個星期|住两星期|兩個星期|两个星期/.test(t)
   );
-}
-
-/**
- * @param {Date} date
- * @returns {string}
- */
-function formatDdMmYyyy(date) {
-  const dd = String(date.getDate()).padStart(2, '0');
-  const mm = String(date.getMonth() + 1).padStart(2, '0');
-  const yyyy = date.getFullYear();
-  return `${dd}-${mm}-${yyyy}`;
 }
 
 /**
@@ -388,12 +399,15 @@ export function enrichStateForLeave(state) {
  */
 export function hydrateStateFromTranscript(state) {
   const lines = Array.isArray(state.transcript) ? state.transcript : [];
+  applyPostponedFromTranscript(state);
   for (const line of lines) {
     if (!String(line).startsWith('User: ')) continue;
     const body = String(line).slice(6);
     if (isRobotOnlyMessage(body)) continue;
     hydrateStateFromText(state, body);
   }
+  applyShortTermAcceptFromTranscript(state);
+  applyPostponedFromTranscript(state);
 }
 
 /**
@@ -454,6 +468,13 @@ export function hydrateStateFromText(state, text, opts = {}) {
   }
   if (Array.isArray(args.area) && args.area.length) {
     state.area = args.area.map(String);
+  } else if (args.areaFlexible) {
+    state.area = [];
+  } else if (
+    state.extras?.lastSearchNotFound
+    && wantsMoreCatalogOptions(text)
+  ) {
+    state.area = [];
   }
   if (args.guests != null && !state.residents) {
     if (args.family || args.hasChild) state.residents = 'family';
@@ -477,28 +498,38 @@ export function hydrateStateFromText(state, text, opts = {}) {
       state.residents = 'friends';
     }
   }
-  if (args.days_to_checkin != null) {
-    state.extras.days_to_checkin = args.days_to_checkin;
-    state.planningToMove = planningFromDays(args.days_to_checkin);
-    const d = new Date();
-    d.setHours(0, 0, 0, 0);
-    d.setDate(d.getDate() + Number(args.days_to_checkin));
-    state.routingMoveInDate = formatDdMmYyyy(d);
-    state.savedMoveInDate = state.routingMoveInDate;
-  } else if (state.routingMoveInDate || state.savedMoveInDate) {
-    const fromDate = daysToCheckinFromMoveInDate(
+  if (state.routingMoveInDate || state.savedMoveInDate) {
+    const upcoming = upcomingClientMoveInDate(
       state.routingMoveInDate || state.savedMoveInDate,
     );
-    if (fromDate != null) {
+    if (upcoming) {
+      state.routingMoveInDate = upcoming;
+      state.savedMoveInDate = upcoming;
+      const fromDate = daysToCheckinFromMoveInDate(upcoming);
       state.extras.days_to_checkin = fromDate;
       state.planningToMove = planningFromDays(fromDate);
+    } else {
+      state.routingMoveInDate = null;
+      state.savedMoveInDate = null;
+      state.extras.days_to_checkin = null;
     }
   }
   const extractedUnit = extractUnitNumber(text);
   if (extractedUnit && !state.unitNumber) state.unitNumber = extractedUnit;
   const unitInFocus = isUnitInFocus(state);
 
-  if (looksLikeRoomRequest(text) && !unitInFocus) {
+  if (looksLikeBothApartmentAndRoom(text) && !unitInFocus) {
+    state.extras.housingBoth = true;
+    if (!state.apartmentType || ['room', 'single_room', 'ensuite_room'].includes(String(state.apartmentType))) {
+      state.apartmentType = 'apartment';
+    }
+    state.types = [];
+    if (state.activeScenario === 'sharing') {
+      route(null);
+      if (state.category === 'sharing') state.category = null;
+    }
+  } else if (looksLikeRoomRequest(text) && !unitInFocus) {
+    state.extras.housingBoth = false;
     if (/\bensuite(?:\s+room)?\b/i.test(text)) {
       state.apartmentType = 'ensuite_room';
       state.types = [11];
@@ -524,6 +555,7 @@ export function hydrateStateFromText(state, text, opts = {}) {
     looksLikeWholeApartment(text)
     && !['room', 'single_room', 'ensuite_room'].includes(String(state.apartmentType || ''))
   ) {
+    state.extras.housingBoth = false;
     state.apartmentType = 'apartment';
     if (state.activeScenario === 'sharing') {
       route(null);
@@ -541,13 +573,13 @@ export function hydrateStateFromText(state, text, opts = {}) {
 
   if (
     (state.activeScenario === 'short_term' || state.category === 'short_term')
-    && looksLikeAffirmative(text)
+    && looksLikeShortTermAccept(text)
     && !(Number(state.period) >= 1)
   ) {
     state.period = 1;
   }
 
-  if (args.areaFlexible) state.extras.areaFlexible = true;
+  state.extras.areaFlexible = Boolean(args.areaFlexible);
 
   if (looksLikeHousingBreakage(text)) state.extras.housingBreakageHint = true;
   if (looksLikeCurrentResident(text)) state.extras.tenantResidentHint = true;
@@ -587,7 +619,7 @@ export function hydrateStateFromText(state, text, opts = {}) {
   } else if (!state.activeScenario) {
     if (looksLikeRoomRequest(text) && !unitInFocus) {
       route('sharing');
-    } else if (args.days_to_checkin != null && args.days_to_checkin <= 1) {
+    } else if (state.extras?.days_to_checkin != null && Number(state.extras.days_to_checkin) <= 1) {
       route('urgent_move_in');
     }
   }
@@ -615,11 +647,21 @@ export function hydrateStateFromText(state, text, opts = {}) {
 
   if (
     (state.activeScenario === 'short_term' || state.category === 'short_term')
+    && state.extras?.shortTermNoticeSent
+    && looksLikeNegative(text)
+    && !looksLikeShortTermAccept(text)
+  ) {
+    route('non_target');
+    if (canReplaceCategory(state.category, 'non_target')) state.category = 'non_target';
+  }
+
+  if (
+    (state.activeScenario === 'short_term' || state.category === 'short_term')
     && Number(state.period) >= 1
   ) {
     state.extras.shortTermAccepted = true;
     state.extras.shortTermNoticeSent = true;
-    if (state.apartmentType === 'room') {
+    if (state.apartmentType === 'room' && !state.extras?.housingBoth) {
       const activated = route('sharing');
       if (activated?.ok === false || state.activeScenario === 'short_term') {
         state.activeScenario = null;
@@ -635,17 +677,16 @@ export function hydrateStateFromText(state, text, opts = {}) {
   if (
     Number(state.budget) > 0
     && state.extras.days_to_checkin != null
-    && !['sharing', 'short_term', 'ejari', 'non_target', 'postponed'].includes(state.activeScenario || '')
+    && !['short_term', 'ejari', 'non_target', 'postponed'].includes(state.activeScenario || '')
   ) {
     const classified = classifyBudgetTarget({
       price: Number(state.budget),
-      types: state.types,
+      types: coerceTypesForApartmentIntent(state, state.types),
       area: state.area,
       period: state.period,
       days_to_checkin: state.extras.days_to_checkin,
-      move_in_date: state.routingMoveInDate,
-      exclude_ids: state.excludeIds,
-    }, loadApartments(portalId));
+      move_in_date: state.savedMoveInDate || state.routingMoveInDate,
+    }, loadOfferApartments(portalId));
     if (classified.category && canReplaceCategory(state.category, classified.category)) {
       state.category = classified.category;
       if (classified.category === 'out_of_budget') {
@@ -685,15 +726,50 @@ export function hydrateStateFromText(state, text, opts = {}) {
   }
 
   // After a miss: any param change from the client counts as the required flex.
-  if (state.extras?.lastSearchNotFound && !state.extras?.flexApplied) {
-    const flexed =
-      paramsChanged
-      || /\b(yes|да|ok|okay|можно|согласен|raise|выше|другой|another|flex|гибк)\b/i.test(text);
-    if (flexed) {
-      state.extras.flexApplied = true;
-      state.extras.searchedAfterFlex = false;
+  if (state.extras?.lastSearchNotFound && !state.extras?.flexApplied && !emptySearchHandoffDue(state)) {
+    const probe = state.extras.emptySearchProbe;
+    if (probe?.kind && looksLikeNegative(text) && !paramsChanged) {
+      const refused = Array.isArray(state.extras.emptySearchRefused)
+        ? state.extras.emptySearchRefused
+        : [];
+      if (!refused.includes(probe.kind)) refused.push(probe.kind);
+      state.extras.emptySearchRefused = refused;
+      if (state.extras.lastSearchArgs) {
+        refreshEmptySearchProbe(state, loadOfferApartments(portalId), {
+          searchArgs: state.extras.lastSearchArgs,
+          dateMissKind: state.extras.lastSearchDateMiss,
+          dropArea: Boolean(probe.dropArea),
+        });
+      }
+    } else {
+      const flexed =
+        paramsChanged
+        || /\b(yes|да|ok|okay|можно|согласен|raise|выше|другой|another|flex|гибк)\b/i.test(text);
+      if (flexed) {
+        if (probe?.kind && !paramsChanged) applyEmptySearchProbe(state);
+        state.extras.flexApplied = true;
+        state.extras.searchedAfterFlex = false;
+      }
     }
   }
+}
+
+/**
+ * Store the LLM-recognized client move-in when it is today or later. Routing runs in the following hydrate.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {string} moveInDate
+ * @returns {void}
+ */
+export function applyClientMoveInDate(state, moveInDate) {
+  const normalized = upcomingClientMoveInDate(moveInDate);
+  if (!state || !normalized) return;
+  state.routingMoveInDate = normalized;
+  state.savedMoveInDate = normalized;
+  state.extras = state.extras || {};
+  const days = daysToCheckinFromMoveInDate(normalized);
+  state.extras.days_to_checkin = days;
+  state.planningToMove = planningFromDays(days);
 }
 
 /**
@@ -724,8 +800,9 @@ export function looksLikeNonTarget(text) {
 export function looksLikeCurrentResident(text) {
   const t = String(text || '');
   return (
-    /(?:уже\s+)?живу\s+(?:у\s+вас|в\s+вашей|в\s+colife)|я\s+ваш\s+жилец|я\s+уже\s+жилец|живу\s+в\s+вашей\s+квартир/i.test(t)
-    || /\b(already\s+(live|living)\s+(here|with\s+you|at\s+colife)|i\s+live\s+in\s+your|current\s+tenant)\b/i.test(t)
+    /(?:уже\s+)?живу\s+(?:у\s+вас|в\s+вашей|в\s+colife)|я\s+(?:ваш\s+)?жилец|я\s+уже\s+жилец|живу\s+в\s+вашей\s+квартир/i.test(t)
+    || /\b(already\s+(live|living)\s+(here|with\s+you|at\s+colife)|i\s+live\s+(here|in\s+your)|i(?:'m| am)\s+(?:a\s+)?(?:current\s+)?tenant|current\s+tenant)\b/i.test(t)
+    || /我而家住緊|我是租客|我住緊你哋/.test(t)
   );
 }
 
@@ -739,8 +816,11 @@ export function looksLikeHousingBreakage(text) {
     /поломк|протечк|сломал|теч[её]т|засор/i.test(t)
     || /не\s+работает.{0,30}(кран|смесител|унитаз|двер|замк|кондицион|интернет|свет|розетк)/i.test(t)
     || /у меня в квартире.{0,40}(поломк|протечк|теч|не работает|сломал)/i.test(t)
-    || /\b(maintenance|repair|broken|leak)\b.{0,40}\b(flat|apartment|room|unit)\b/i.test(t)
+    ||     /\b(maintenance|repair|broken|leak)\b.{0,40}\b(flat|apartment|room|unit)\b/i.test(t)
     || /\b(flat|apartment|room|unit)\b.{0,40}\b(broken|leak|repair|maintenance)\b/i.test(t)
+    || /\b(aircon|air[- ]?conditioning|\bac)\b.{0,40}\b(broken|not working|doesn't work|does not work|faulty|fault)\b/i.test(t)
+    || /\b(broken|not working)\b.{0,20}\b(aircon|air[- ]?conditioning|\bac)\b/i.test(t)
+    || /кондиционер.{0,20}не\s+работает|не\s+работает.{0,20}кондиционер/i.test(t)
   );
 }
 
@@ -769,7 +849,57 @@ export function looksLikeTenantIssue(text, state = null) {
 export function isBareGreeting(text) {
   const t = String(text || '').trim();
   if (!t || t.length > 48) return false;
-  return /^(hi|hello|hey|привет|здравствуй(?:те)?|добр(?:ый|ое|ого)\s+(?:дн[яь]|вечер|утро)|good\s+(?:morning|afternoon|evening))(?:\s+there)?[\s!.🙂😊👋]*$/iu.test(t);
+  return /^(hi|hello|hey|привет|здравствуй(?:те)?|добр(?:ый|ое|ого)\s+(?:дн[яь]|вечер|утро)|good\s+(?:morning|afternoon|evening)|你好|哈囉|早晨)(?:\s+there)?[\s!.🙂😊👋]*$/iu.test(t);
+}
+
+/**
+ * Detect the HK/AE short-term minimum-stay notice in a bot line.
+ *
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function looksLikeShortTermNotice(text) {
+  return /(?:минимальн\p{L}*\s+срок|minimum\s+stay|最短租期|30\s*days or longer|от\s*30\s*дн|至少\s*30)/iu.test(
+    String(text || ''),
+  );
+}
+
+/**
+ * Restore short-term notice/accept flags from transcript after restart.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @returns {void}
+ */
+function applyShortTermAcceptFromTranscript(state) {
+  const lines = Array.isArray(state?.transcript) ? state.transcript : [];
+  let seenNotice = false;
+  let acceptedAfterNotice = false;
+  for (const line of lines) {
+    const raw = String(line || '');
+    if (/^Bot: /i.test(raw) && looksLikeShortTermNotice(raw.replace(/^Bot:\s*/i, ''))) {
+      seenNotice = true;
+      continue;
+    }
+    if (!seenNotice || !raw.startsWith('User: ')) continue;
+    const body = raw.slice(6);
+    if (isRobotOnlyMessage(body)) continue;
+    if (looksLikeShortTermAccept(body)) acceptedAfterNotice = true;
+  }
+  if (!seenNotice) return;
+  state.extras = state.extras || {};
+  state.extras.shortTermNoticeSent = true;
+  if (!acceptedAfterNotice && !(Number(state.period) >= 1)) return;
+  if (!(Number(state.period) >= 1)) state.period = 1;
+  state.extras.shortTermAccepted = true;
+  if (state.activeScenario === 'short_term' || state.category === 'short_term') {
+    if (state.apartmentType === 'room' && !state.extras?.housingBoth) {
+      state.activeScenario = 'sharing';
+      state.category = 'sharing';
+    } else {
+      state.activeScenario = null;
+      if (state.category === 'short_term') state.category = null;
+    }
+  }
 }
 
 /**
@@ -779,13 +909,81 @@ export function isBareGreeting(text) {
  * @returns {boolean}
  */
 export function looksLikeAffirmative(text) {
-  const t = String(text || '').trim();
+  const raw = String(text || '').trim();
+  const t = (raw.split(/\n/).map((line) => line.trim()).find(Boolean) || '');
   if (!t || t.length > 64) return false;
   return (
-    /^(да|yes|ok|okay|ага|угу|конечно|согласен|согласна|готов|готова|можно|sure|yep|yeah|fine)([.!,…]|$)/iu.test(t)
+    /^(да|yes|ok|okay|ага|угу|конечно|согласен|согласна|готов|готова|можно|sure|yep|yeah|fine|可以|好)([.!,…]|$)/iu.test(t)
     || /^(да|yes)[,!]?\s+(?:готов|готова|можно|согласен|sure|ok|okay)\b/iu.test(t)
+    || /^(yes|да)[,!]?\s+(?:i am|i'm|i’m)(?:\s+(?:open|ready|fine|ok|okay|sure))?[.!,…]*$/iu.test(t)
+    || /^(yes|да)[,!]?\s+(?:sure|ok|okay|of course|open|ready|fine)[.!,…]*$/iu.test(t)
+    || /^(yes|да)[,!]?\s+(?:i can|i could|we can|i will|могу)(?:\s+(?:do(?:\s+(?:it|that))?|stay|consider(?:\s+(?:it|that))?))?[.!,…]*$/iu.test(t)
     || /готов\p{L}*\s+(?:рассмотр|на\s+месяц|от\s+месяц|30)/iu.test(t)
   );
+}
+
+/**
+ * Client accepts the 30-day minimum, including stay-length phrasing.
+ *
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function looksLikeShortTermAccept(text) {
+  if (looksLikeAffirmative(text)) return true;
+  const raw = String(text || '').trim();
+  const t = (raw.split(/\n/).map((line) => line.trim()).find(Boolean) || '');
+  if (!t || t.length > 80) return false;
+  return (
+    /\b(?:i can|i could|we can|i(?:'m| am) (?:open|ready|fine|ok|okay)|happy to)\b.{0,32}\b(?:30\s*days?|a month|1\s*month|one month)\b/iu.test(t)
+    || /^(?:30\s*days?(?:\s+or longer)?|(?:a|1|one)\s*month)\s+(?:is\s+)?(?:fine|ok|okay|good|works)[.!,…]*$/iu.test(t)
+    || /(?:могу|можем)\s+(?:на\s+)?(?:30\s*(?:дн(?:я|ей)?|days?)|месяц)/iu.test(t)
+  );
+}
+
+/**
+ * Detect the postponed booking-window notice in a bot line.
+ *
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function looksLikePostponedNotice(text) {
+  return /бронирован\p{L}*\s+становится\s+доступн|booking becomes available|можете ли заехать раньше|can you move in before/iu.test(
+    String(text || ''),
+  );
+}
+
+/**
+ * Restore postponed notice/outcome flags from transcript after restart.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @returns {void}
+ */
+function applyPostponedFromTranscript(state) {
+  const lines = Array.isArray(state?.transcript) ? state.transcript : [];
+  let seenNotice = false;
+  let earlierOk = false;
+  let keepFar = false;
+  for (const line of lines) {
+    const raw = String(line || '');
+    if (/^Bot: /i.test(raw) && looksLikePostponedNotice(raw.replace(/^Bot:\s*/i, ''))) {
+      seenNotice = true;
+      continue;
+    }
+    if (!seenNotice || !raw.startsWith('User: ')) continue;
+    const body = raw.slice(6);
+    if (isRobotOnlyMessage(body)) continue;
+    if (looksLikeAffirmative(body)) {
+      earlierOk = true;
+      keepFar = false;
+    } else if (looksLikeNegative(body)) {
+      keepFar = true;
+    }
+  }
+  if (!seenNotice) return;
+  state.extras = state.extras || {};
+  state.extras.postponedNoticeSent = true;
+  if (earlierOk) state.extras.postponedEarlierOk = true;
+  if (keepFar && !earlierOk) state.extras.postponedKeepFar = true;
 }
 
 /**
@@ -802,7 +1000,9 @@ export function looksLikeNegative(text) {
     /^(нет|no|nope|не\s+надо|не\s+нужно|не\s+хочу|не\s+могу|не\s+получится|не\s+выйдет|позже)([.!,…]|$)/iu.test(t)
     || /^(нет|no)[,!]?\s+(?:не\s+могу|позже|только|на\s+эту)/iu.test(t)
     || /не\s+могу\s+(?:раньше|ранее|раньше\s+заехать)/iu.test(t)
+    || /\b(?:i\s+)?(?:can(?:no|')t|cannot|unable to)\s+(?:move in earlier|come earlier|do (?:30|a month)|stay (?:30|a month))/i.test(t)
     || /только\s+(?:в\s+)?(?:ма[йяе]|июн|июл|авг|сент|окт|нояб|дек|январ|феврал|март|апрел)/iu.test(t)
+    || /^(不行|唔得|唔可以)([.!,…]|$)/u.test(t)
   );
 }
 
@@ -940,10 +1140,15 @@ export function looksLikeRobotTemplate(text) {
  */
 export function extractUnitNumber(text) {
   const t = String(text || '');
-  const m =
-    t.match(/\b(?:unit|юнит)\s*[#:]?\s*(\d+(?:[./-]\d+[a-zA-Z]?)*)\b/i)
-    || t.match(/\b(\d{1,4}\.\d{1,3})\b/);
-  if (m) return m[1];
+  const prefixed = t.match(/\b(?:unit|юнит)\s*[#:]?\s*(\d+(?:[./-]\d+[a-zA-Z]?)*)\b/i);
+  if (prefixed) return prefixed[1];
+  const bare = t.match(/\b(\d{2,4}\.\d)\b/);
+  if (bare) {
+    const after = t.slice((bare.index || 0) + bare[1].length);
+    if (!/^\s*(?:months?|мес(?:яц|яца|яцев)?|days?|дн(?:я|ей)?|weeks?|недел)/i.test(after)) {
+      return bare[1];
+    }
+  }
   const fromUrl = extractApartmentIdsFromUrl(t);
   if (fromUrl.length) return String(fromUrl[0]);
   return null;
@@ -1023,6 +1228,7 @@ export function looksLikeReasoningLeak(text) {
   if (/^\[?\s*end of turn\s*\]?$/i.test(t)) return true;
   if (/dialog state json|tool_call|function call|unified decision cycle/i.test(t)) return true;
   if (/exact next step\s*:/i.test(t)) return true;
+  if (looksLikeTechnicalClientText(t)) return true;
   // Soft heuristics only on long dumps (avoid eating short client replies).
   if (t.length < 120) return false;
   return (
@@ -1033,6 +1239,36 @@ export function looksLikeReasoningLeak(text) {
     /original (?:late )?move-in date\s*:/i.test(t) ||
     /^summary\s*:\s*-\s*original/i.test(t)
   );
+}
+
+/**
+ * Internal keys, tool names and other non-client text must never be sent.
+ *
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function looksLikeTechnicalClientText(text) {
+  const t = String(text || '').trim();
+  if (!t) return false;
+  return (
+    /skill:[a-z0-9_:-]+/i.test(t)
+    || /(?:^|[^\p{L}\p{N}_])notices#[a-z0-9_]+/iu.test(t)
+    || /\b(?:make_answer|qualify_lead|search_apartments|leave_chat|activate_scenario|set_wikibot_in_chat_status|set_move_in_date|classify_budget_target|get_apartment_by_unit_number|redirect_to_operator)\b/i.test(t)
+    || /\b(?:agentInstruction|tool_call|function_call)\b/i.test(t)
+    || /\bUF_CRM_[A-Z0-9_]+\b/.test(t)
+    || /\bterminal\s*[AB]\b/i.test(t)
+  );
+}
+
+/**
+ * Notice key the model copied into make_answer, if the whole reply is that key.
+ *
+ * @param {string} text
+ * @returns {string|null}
+ */
+export function clientNoticeKeyFromText(text) {
+  const m = String(text || '').trim().match(/^(?:skill:client_notices#|notices#)([a-z0-9_]+)$/i);
+  return m ? m[1].toLowerCase() : null;
 }
 
 /**
@@ -1081,7 +1317,7 @@ function normalizeUrlBbcode(text) {
   out = out.replace(/\[url=[^\]]*\]/gi, ' ');
   out = out.replace(/\[\/url\]/gi, ' ');
   out = out.replace(/\[\/?url[^\]]*\]/gi, ' ');
-  out = out.replace(/(?:(?:https?:\/\/[^\s\]<>"']+)\s*)+/g, (run) => {
+  out = out.replace(/(?:(?:https?:\/\/[^\s\]<>"']+)[^\S\n]*)+/g, (run) => {
     const urls = [...run.matchAll(/https?:\/\/[^\s\]<>"']+/g)].map((m) => cleanHttpUrl(m[0]));
     /** @type {string[]} */
     const unique = [];
@@ -1137,7 +1373,8 @@ export function clampToMaxQuestions(text, maxQuestions = 2) {
   if (!t) return t;
   const max = Math.max(1, Math.min(3, Number(maxQuestions) || 2));
 
-  const numbered = [...t.matchAll(/(?:^|\n)\s*(\d+)[\).:]\s*([^\n]+)/g)];
+  const numbered = [...t.matchAll(/(?:^|\n)\s*(\d+)[\).:]\s*([^\n]+)/g)]
+    .filter((row) => /[?？]/.test(String(row[2] || '')));
   const overflow = numbered.some((row) => Number(row[1]) > max);
   if (overflow || (max === 1 && numbered.some((row) => Number(row[1]) >= 2))) {
     const items = numbered
@@ -1185,7 +1422,7 @@ export function clampToOneQuestion(text) {
  */
 export function prepareClientAnswer(text, lang = null) {
   let out = sanitizeClientText(text);
-  if (!out || looksLikeReasoningLeak(out)) return '';
+  if (!out || looksLikeReasoningLeak(out) || looksLikeTechnicalClientText(out)) return '';
   out = localizeReplyTypeLabels(out, lang);
   return clampToMaxQuestions(out, 2);
 }

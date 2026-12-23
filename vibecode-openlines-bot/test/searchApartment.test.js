@@ -7,6 +7,7 @@ import {
   extractDaysToCheckin,
   extractPeriodFromDateRange,
   extractSearchArgs,
+  budgetPriceForSearch,
   getPriceToCheck,
   moveInDateFromDays,
   normalizeMoveInDate,
@@ -15,7 +16,15 @@ import {
   periodCoveredByLadder,
   resolveMoveInDateInput,
   searchApartments,
+  searchQualifyFlexOffers,
+  catalogAvailableFromDate,
+  catalogSearchLimit,
+  wantsAllCatalogOptions,
+  catalogMoveInMissKind,
   unitFitsMoveIn,
+  clientStatedPeriod,
+  probeEmptySearchFlex,
+  emptySearchProbeSafetyText,
 } from '../lib/searchApartment.js';
 import {
   countMissingCoreQualify,
@@ -41,6 +50,7 @@ const sample = [
     category: 'A',
     priceUnit: 'month',
     price: 6599,
+    availableFrom: 'now',
     priceVariants: [
       { period: '1 month', price: '6599' },
       { period: '6 months', price: '6199' },
@@ -59,6 +69,7 @@ const sample = [
     category: 'A',
     priceUnit: 'month',
     price: 6899,
+    availableFrom: 'now',
     priceVariants: [
       { period: '1 month', price: '6899' },
       { period: '12 months', price: '5799' },
@@ -76,6 +87,7 @@ const sample = [
     category: 'L',
     priceUnit: 'year',
     price: 80000,
+    availableFrom: 'now',
     priceVariants: [{ period: '12 months', price: '80000' }],
     text: 'Hamilton',
   },
@@ -88,6 +100,63 @@ test('extracts area/type/price', () => {
   assert.deepEqual(args.area, ['JVC']);
   assert.deepEqual(args.types, [0]);
   assert.equal(args.price, 7000);
+});
+
+test('unknown stay filters by headline price, not cheapest long-stay band', () => {
+  const room = {
+    uid: '90',
+    apartmentId: 90,
+    title: 'Single Room Kennedy Town',
+    link: 'https://colife.hk/tproduct/90',
+    area: 'Kennedy Town',
+    type: 'Single room',
+    rentType: 'R2R',
+    category: 'A',
+    priceUnit: 'month',
+    price: 10350,
+    priceVariants: [
+      { period: '1-3 months', price: '10350' },
+      { period: '7-12 months', price: '9450' },
+    ],
+    availableFrom: 'December',
+  };
+  assert.equal(budgetPriceForSearch(room, null), 10350);
+  const miss = searchApartments({ price: 9000, exclude_ids: [] }, [room]);
+  assert.equal(miss.error, 'not_found');
+  const hit = searchApartments({ price: 10000, period: 12, exclude_ids: [] }, [room]);
+  assert.equal(hit.apartments?.[0]?.apartment?.apartmentId, 90);
+});
+
+test('search returns at most 3 matches even when more units fit', () => {
+  const rooms = [1, 2, 3, 4, 5, 6].map((id) => ({
+    uid: String(id),
+    apartmentId: id,
+    title: `Single Room ${id}`,
+    link: `https://colife.hk/tproduct/${id}`,
+    area: 'Jordan',
+    type: 'Single room',
+    rentType: 'R2R',
+    category: 'A',
+    priceUnit: 'month',
+    price: 9000 + id,
+    priceVariants: [{ period: '1-3 months', price: String(9000 + id) }],
+    availableFrom: 'December',
+  }));
+  const capped = searchApartments({ price: 10000, exclude_ids: [] }, rooms);
+  assert.equal((capped.apartments || []).length, 3);
+  const allCap = searchApartments({ price: 10000, exclude_ids: [], maxResults: 5 }, rooms);
+  assert.equal((allCap.apartments || []).length, 5);
+});
+
+test('catalogSearchLimit is 3 by default and 5 when client asks for all', () => {
+  assert.equal(wantsAllCatalogOptions('seeing all the listings under $10000'), true);
+  assert.equal(wantsAllCatalogOptions('покажи все варианты'), true);
+  assert.equal(wantsAllCatalogOptions('Any other options?'), false);
+  assert.equal(catalogSearchLimit(['User: studio in JVC'], 'studio in JVC'), 3);
+  assert.equal(
+    catalogSearchLimit(['User: seeing all the listings under $10000'], 'Beginning of January'),
+    5,
+  );
 });
 
 test('searchApartments returns up to 3 and supports exclude_ids', () => {
@@ -120,9 +189,48 @@ test('extractApartmentIdsFromUrl handles HK and AE tproduct links', async () => 
     [177383254123],
   );
   const state = { excludeIds: [1], shownLinks: ['https://colife.hk/tproduct/328909883953-studio-x'] };
-  assert.deepEqual(mergeSearchExcludeIds(state, { exclude_ids: [] }).sort(), [1, 328909883953]);
+  assert.deepEqual(mergeSearchExcludeIds(state, { exclude_ids: [1, 99] }), [328909883953]);
   rememberShownCatalogFromText(state, 'see https://colife.ae/catalog/tproduct/605208928-177383254123-studio-x');
   assert.ok(state.excludeIds.includes(177383254123));
+  rememberShownCatalogFromText(
+    state,
+    '[url=https://colife.hk/tproduct/584019147253-single-room-mei-sun-lau-hku]https://colife.hk/tproduct/584019147253-single-room-mei-sun-lau-hku[/url]',
+  );
+  assert.ok(mergeSearchExcludeIds(state).includes(584019147253));
+});
+
+test('searchApartments skips test listings', () => {
+  const catalog = [
+    {
+      uid: '518952402443',
+      apartmentId: 518952402443,
+      title: 'Single room Mong Kok test',
+      link: 'https://colife.hk/tproduct/518952402443-single-room-argyle-street-mong-kok',
+      area: 'Mong Kok',
+      type: 'Single room',
+      rentType: 'R2R',
+      category: 'A',
+      price: 9200,
+      priceVariants: [{ period: '7-12 months', price: '8400' }],
+      availableFrom: 'December',
+    },
+    {
+      uid: '622255080413',
+      apartmentId: 622255080413,
+      title: 'Single room Sai Ying Pun',
+      link: 'https://colife.hk/tproduct/622255080413-single-room-sai-ying-pun',
+      area: 'Sai Ying Pun',
+      type: 'Single room',
+      rentType: 'R2R',
+      category: 'A',
+      price: 9920,
+      priceVariants: [{ period: '7-12 months', price: '9120' }],
+      availableFrom: 'December',
+    },
+  ];
+  const hit = searchApartments({ types: [10], price: 10000, period: 12 }, catalog);
+  assert.equal((hit.apartments || []).length, 1);
+  assert.equal(hit.apartments[0].apartment.apartmentId, 622255080413);
 });
 
 test('searchApartments never returns a unit already in exclude_links', () => {
@@ -225,6 +333,10 @@ test('parses HKD and dollar budgets', () => {
   assert.equal(extractSearchArgs('бюджет 10000 hkd').price, 10000);
   assert.equal(extractSearchArgs('$12000').price, 12000);
   assert.equal(extractSearchArgs('budget 12000 HKD').price, 12000);
+  assert.equal(extractSearchArgs('01/10/2027').price, undefined);
+  assert.equal(extractSearchArgs('I move in on 01/10/2027, budget 12000').price, 12000);
+  assert.equal(extractSearchArgs('Change the area').areaFlexible, true);
+  assert.equal(extractSearchArgs('Change area').areaFlexible, true);
 });
 
 test('noisy speech aliases for move-in type period', () => {
@@ -252,6 +364,7 @@ test('priceFlex is +10% and fractional period uses nearest months', () => {
 
 test('qualify stall helpers detect image and foreign link dumps', () => {
   assert.equal(looksLikeImageMention('I sent a photo of the room'), true);
+  assert.equal(looksLikeImageMention('can you send a picture of the room'), false);
   assert.equal(looksLikeImageMention('budget 20k'), false);
   assert.equal(
     looksLikeNonCatalogLinkDump('https://www.instagram.com/p/abc123/'),
@@ -297,9 +410,29 @@ test('date range mid Feb–mid June sets period and move-in', () => {
   assert.ok(febJune.days_to_checkin != null);
 });
 
+test('by end of named month is the last day of that month', () => {
+  assert.equal(extractDaysToCheckin('By end of Dec'), expectedDaysUntil(31, 12));
+  assert.equal(extractDaysToCheckin('by end of December'), expectedDaysUntil(31, 12));
+  assert.equal(extractDaysToCheckin('к концу декабря'), expectedDaysUntil(31, 12));
+});
+
+test('stay range uses the start date as move-in', () => {
+  const range = 'We are planning to be in HK from 26th of Dec to Jan 4th';
+  assert.equal(extractDaysToCheckin(range), expectedDaysUntil(26, 12));
+  assert.equal(extractDaysToCheckin('from 26th of Dec to Jan 4th'), expectedDaysUntil(26, 12));
+  assert.equal(extractDaysToCheckin('from Dec 26th to Jan 4th'), expectedDaysUntil(26, 12));
+  assert.equal(extractPeriodFromDateRange(range), undefined);
+  assert.equal(extractSearchArgs(range).days_to_checkin, expectedDaysUntil(26, 12));
+  assert.equal(extractSearchArgs(range).period, undefined);
+  assert.equal(extractPeriodFromDateRange('from 26th of December to 26th of January'), 1);
+});
+
 test('parses budgets with k suffix and after dates', () => {
   assert.equal(extractSearchArgs('3 month and 4k').price, 4000);
   assert.equal(extractSearchArgs('year 15k 1br').price, 15000);
+  assert.equal(extractSearchArgs('I need housing this year').period, undefined);
+  assert.deepEqual(extractSearchArgs('3 bedroom').types, [3]);
+  assert.equal(extractSearchArgs('3.5 months').period, 3.5);
   assert.equal(extractSearchArgs('13k AED Maximum').price, 13000);
   assert.equal(
     extractSearchArgs(
@@ -336,7 +469,23 @@ test('get_min_price and ladder use period, not scalar month only', () => {
 
   assert.equal(getMinPrice([0], 1, 1).min_price, 6599);
   assert.equal(getMinPrice([0], 1, 12).min_price, 5499);
-  assert.equal(getMinPrice([0], 1, null).min_price, 5499);
+  assert.equal(getMinPrice([0], 1, null).min_price, 6599);
+});
+
+test('HK up-to period label -3 months covers stays of 1 to 3 months', () => {
+  const ladder = convertPriceVariants({
+    priceUnit: 'month',
+    price: 9920,
+    priceVariants: [
+      { period: '-3 months', price: '9920' },
+      { period: '4-6 months', price: '10720' },
+      { period: '7-12 months', price: '9120' },
+    ],
+  });
+  assert.equal(getPriceToCheck(ladder, 1), 9920);
+  assert.equal(getPriceToCheck(ladder, 3), 9920);
+  assert.equal(getPriceToCheck(ladder, 5), 10720);
+  assert.equal(getPriceToCheck(ladder, 12), 9120);
 });
 
 test('HK period ranges match stay length, not first edition only', () => {
@@ -400,6 +549,12 @@ test('badge availableFrom dates parse for move-in fit', () => {
   const till = parseIsoDate('Till 21 December');
   const fromDay = parseIsoDate('From 21 December');
   assert.ok(till && fromDay && till.getTime() > fromDay.getTime());
+  const fromLabel = catalogAvailableFromDate('From 21 December');
+  const fromParsed = parseIsoDate('From 21 December');
+  assert.equal(
+    fromLabel,
+    `${String(fromParsed.getDate()).padStart(2, '0')}-${String(fromParsed.getMonth() + 1).padStart(2, '0')}-${fromParsed.getFullYear()}`,
+  );
 });
 
 test('14-day max move-in window from availability', () => {
@@ -409,6 +564,32 @@ test('14-day max move-in window from availability', () => {
   assert.equal(unitFitsMoveIn('From 11 January', '16-01-2027').fits, true);
   assert.equal(unitFitsMoveIn('From 11 January', '01-01-2027').reason, 'before_available');
   assert.equal(unitFitsMoveIn('From 7 January', '15-01-2027').fits, true);
+});
+
+test('catalogMoveInMissKind detects late move-in against current rooms', () => {
+  const catalog = [
+    {
+      apartmentId: 152,
+      uid: 152,
+      type: 'Single room',
+      area: 'Mong Kok',
+      link: 'https://colife.hk/tproduct/152',
+      availableFrom: 'December',
+      price: 9200,
+      priceVariants: [{ period: '7-12 months', price: '8400' }],
+    },
+  ];
+  const late = new Date();
+  late.setDate(late.getDate() + 60);
+  const lateDd = `${String(late.getDate()).padStart(2, '0')}-${String(late.getMonth() + 1).padStart(2, '0')}-${late.getFullYear()}`;
+  assert.equal(
+    catalogMoveInMissKind(
+      { types: [10], price: 10000, period: 12 },
+      catalog,
+      lateDd,
+    ),
+    'after_max_window',
+  );
 });
 
 test('period outside ladder is not covered and has no price', () => {
@@ -531,7 +712,7 @@ test('classify_budget_target target vs out_of_budget', () => {
     { area: ['JVC'], types: [0], price: 7000, days_to_checkin: 20, period: 1, exclude_ids: [] },
     sample,
   );
-  assert.equal(ok.category, 'supertarget');
+  assert.equal(ok.category, 'target');
   assert.match(ok.agentInstruction, /qualify_lead|target|supertarget/i);
 
   const target = classifyBudgetTarget(
@@ -559,7 +740,7 @@ test('classify_budget_target target vs out_of_budget', () => {
     sample,
   );
   assert.equal(urgentOob.category, 'out_of_budget');
-  assert.equal(urgentOob.min_price, 5499);
+  assert.equal(urgentOob.min_price, 6599);
 
   // Today/tomorrow + budget OK → always supertarget even without exact match.
   const urgentSt = classifyBudgetTarget(
@@ -588,4 +769,272 @@ test('classify_budget_target target vs out_of_budget', () => {
   );
   assert.notEqual(areaMiss.category, 'out_of_budget');
   assert.equal(areaMiss.hasMatch, false);
+});
+
+test('clientStatedPeriod reads stay only from user lines', () => {
+  assert.equal(clientStatedPeriod(['User: Beginning of January under 10000']), null);
+  assert.equal(clientStatedPeriod(['User: I need 3 months']), 3);
+  assert.equal(clientStatedPeriod(['Bot: stay 1 month', 'User: early January']), null);
+});
+
+test('beginning of January resolves to the 1st', () => {
+  assert.equal(extractDaysToCheckin('Beginning of January'), expectedDaysUntil(1, 1));
+  assert.equal(extractDaysToCheckin('early January'), expectedDaysUntil(1, 1));
+  assert.equal(extractDaysToCheckin('начало января'), expectedDaysUntil(1, 1));
+});
+
+test('search sorts by price and fills the batch with slight over-budget alternatives', () => {
+  const rooms = [
+    { id: 1, price: 9920 },
+    { id: 2, price: 10350 },
+    { id: 3, price: 10400 },
+    { id: 4, price: 9800 },
+  ].map((row) => ({
+    uid: String(row.id),
+    apartmentId: row.id,
+    title: `Single Room ${row.id}`,
+    link: `https://colife.hk/tproduct/${row.id}`,
+    area: 'Sai Ying Pun',
+    type: 'Single room',
+    rentType: 'R2R',
+    category: 'A',
+    priceUnit: 'month',
+    price: row.price,
+    priceVariants: [{ period: '1-3 months', price: String(row.price) }],
+    availableFrom: 'December',
+  }));
+  const hit = searchApartments({ price: 10000, types: [10], exclude_ids: [] }, rooms);
+  const ids = (hit.apartments || []).map((row) => row.apartment.apartmentId);
+  assert.deepEqual(ids.slice(0, 2), [4, 1]);
+  assert.ok(ids.includes(2));
+  assert.ok((hit.apartments || []).some((row) => row.apartment.comment));
+});
+
+test('classify out_of_budget when no in-budget rooms fit the move-in date', () => {
+  const rooms = [
+    {
+      uid: '11',
+      apartmentId: 11,
+      title: 'Single Room Sai Ying Pun',
+      link: 'https://colife.hk/tproduct/11',
+      area: 'Sai Ying Pun',
+      type: 'Single room',
+      rentType: 'R2R',
+      category: 'A',
+      price: 9920,
+      priceVariants: [{ period: '1-3 months', price: '9920' }],
+      availableFrom: 'December',
+    },
+  ];
+  const late = new Date();
+  late.setDate(late.getDate() + 40);
+  const dd = `${String(late.getDate()).padStart(2, '0')}-${String(late.getMonth() + 1).padStart(2, '0')}-${late.getFullYear()}`;
+  const classified = classifyBudgetTarget(
+    {
+      price: 10000,
+      types: [10],
+      period: 1,
+      days_to_checkin: 40,
+      move_in_date: dd,
+    },
+    rooms,
+  );
+  assert.equal(classified.category, 'out_of_budget');
+});
+
+test('classify ignores already shown rooms when an in-budget unit still exists', () => {
+  const rooms = [
+    {
+      uid: '11',
+      apartmentId: 11,
+      title: 'Single Room Sai Ying Pun',
+      link: 'https://colife.hk/tproduct/11',
+      area: 'Sai Ying Pun',
+      type: 'Single room',
+      rentType: 'R2R',
+      category: 'A',
+      price: 9920,
+      priceVariants: [{ period: '1-3 months', price: '9920' }],
+      availableFrom: 'December',
+    },
+  ];
+  const classified = classifyBudgetTarget(
+    {
+      price: 10000,
+      types: [10],
+      period: 1,
+      days_to_checkin: 10,
+      move_in_date: moveInDateFromDays(10),
+      exclude_ids: [11],
+    },
+    rooms,
+  );
+  assert.notEqual(classified.category, 'out_of_budget');
+});
+
+test('next batch continues past the +10% flex cap', () => {
+  const rooms = [
+    { id: 1, price: 9920 },
+    { id: 2, price: 11400 },
+  ].map((row) => ({
+    uid: String(row.id),
+    apartmentId: row.id,
+    title: `Single Room ${row.id}`,
+    link: `https://colife.hk/tproduct/${row.id}`,
+    area: 'Sai Ying Pun',
+    type: 'Single room',
+    rentType: 'R2R',
+    category: 'A',
+    price: row.price,
+    priceVariants: [{ period: '1-3 months', price: String(row.price) }],
+    availableFrom: 'December',
+  }));
+  const capped = searchApartments({ price: 10000, types: [10], exclude_ids: [1] }, rooms);
+  assert.equal(capped.error, 'not_found');
+  const next = searchApartments(
+    { price: 10000, types: [10], exclude_ids: [1], nextBatch: true },
+    rooms,
+  );
+  assert.equal(next.apartments?.[0]?.apartment?.apartmentId, 2);
+  assert.equal(next.apartments?.[0]?.apartment?.price, 11400);
+});
+
+test('get_min_price on a move-in date uses the same fit window as search', () => {
+  setApartmentsCache([
+    {
+      uid: '21',
+      apartmentId: 21,
+      title: 'Single Room Sai Ying Pun',
+      link: 'https://colife.hk/tproduct/21',
+      area: 'Sai Ying Pun',
+      type: 'Single room',
+      rentType: 'R2R',
+      category: 'A',
+      price: 9920,
+      priceVariants: [{ period: '1-3 months', price: '9920' }],
+      availableFrom: 'December',
+    },
+    {
+      uid: '22',
+      apartmentId: 22,
+      title: 'Single Room unknown date',
+      link: 'https://colife.hk/tproduct/22',
+      area: 'Sai Ying Pun',
+      type: 'Single room',
+      rentType: 'R2R',
+      category: 'A',
+      price: 12900,
+      priceVariants: [{ period: '1-3 months', price: '12900' }],
+      availableFrom: '',
+    },
+  ], 2);
+  assert.equal(getMinPrice([10], 2, null, moveInDateFromDays(10)).min_price, 9920);
+});
+
+test('empty-search probe asks stay only when a longer stay opens options', () => {
+  const rooms = [
+    {
+      uid: '31',
+      apartmentId: 31,
+      title: 'Single Room ladder',
+      link: 'https://colife.hk/tproduct/31',
+      area: 'Sai Ying Pun',
+      type: 'Single room',
+      rentType: 'R2R',
+      category: 'A',
+      price: 10720,
+      priceVariants: [
+        { period: '4-6 months', price: '10720' },
+        { period: '7-12 months', price: '9120' },
+      ],
+      availableFrom: 'December',
+    },
+  ];
+  const moveIn = moveInDateFromDays(10);
+  const miss = searchApartments({
+    types: [10],
+    price: 9000,
+    period: 5,
+    move_in_date: moveIn,
+  }, rooms);
+  assert.equal(miss.error, 'not_found');
+  const probe = probeEmptySearchFlex({
+    types: [10],
+    price: 9000,
+    period: 5,
+    move_in_date: moveIn,
+  }, rooms, { sharing: true });
+  assert.equal(probe.kind, 'period');
+  assert.equal(probe.period, 12);
+  const after = searchApartments({
+    types: [10],
+    price: 9000,
+    period: 12,
+    move_in_date: moveIn,
+  }, rooms);
+  assert.ok((after.apartments || []).length >= 1);
+});
+
+test('empty-search probe asks earlier move-in when budget cannot help', () => {
+  const rooms = [
+    {
+      uid: '32',
+      apartmentId: 32,
+      title: 'Single Room Mong Kok',
+      link: 'https://colife.hk/tproduct/32',
+      area: 'Mong Kok',
+      type: 'Single room',
+      rentType: 'R2R',
+      category: 'A',
+      price: 9200,
+      priceVariants: [{ period: '7-12 months', price: '8400' }],
+      availableFrom: 'December',
+    },
+  ];
+  const late = moveInDateFromDays(60);
+  const miss = searchApartments({
+    types: [10, 11],
+    price: 10000,
+    period: 12,
+    move_in_date: late,
+  }, rooms);
+  assert.equal(miss.error, 'not_found');
+  const probe = probeEmptySearchFlex({
+    types: [10, 11],
+    price: 10000,
+    period: 12,
+    move_in_date: late,
+  }, rooms, { sharing: true, dateMissKind: 'after_max_window' });
+  assert.equal(probe.kind, 'move_in');
+  assert.ok(probe.moveIn);
+  const after = searchApartments({
+    types: [10, 11],
+    price: 10000,
+    period: 12,
+    move_in_date: probe.moveIn,
+  }, rooms);
+  assert.ok((after.apartments || []).length >= 1);
+  const budgetProbe = probeEmptySearchFlex({
+    types: [10, 11],
+    price: 20000,
+    period: 12,
+    move_in_date: late,
+  }, rooms, { sharing: true, dateMissKind: 'after_max_window' });
+  assert.equal(budgetProbe.kind, 'move_in');
+  assert.match(
+    emptySearchProbeSafetyText(probe, 'en', 'HKD'),
+    new RegExp(`move in by ${probe.moveIn.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`),
+  );
+});
+
+test('unanswered qualify flex omits missing budget and stay filters', () => {
+  const state = createDialogState();
+  state.area = ['JVC'];
+  assert.equal((searchQualifyFlexOffers(state, sample, []).apartments || []).length, 0);
+  const today = new Date();
+  state.routingMoveInDate = `${String(today.getDate()).padStart(2, '0')}-${String(today.getMonth() + 1).padStart(2, '0')}-${today.getFullYear()}`;
+  const catalog = sample.map((item) => ({ ...item, availableFrom: 'now' }));
+  const found = searchQualifyFlexOffers(state, catalog, []);
+  assert.ok((found.apartments || []).length >= 1);
+  assert.ok((found.apartments || []).length <= 3);
 });

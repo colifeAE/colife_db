@@ -31,6 +31,19 @@ export function apartmentTypeFromRooms(rooms) {
 }
 
 /**
+ * Bitrix OL Bot Apartment Type has Room, not Single/Ensuite.
+ *
+ * @param {string|null|undefined} apartmentType
+ * @returns {string|null}
+ */
+export function crmApartmentTypeKey(apartmentType) {
+  const key = String(apartmentType || '').trim();
+  if (!key) return null;
+  if (key === 'single_room' || key === 'ensuite_room' || key === 'room') return 'room';
+  return key;
+}
+
+/**
  * Catalog / tool type label → rooms filter code.
  *
  * @param {string|null|undefined} type
@@ -60,7 +73,7 @@ export const SHARING_TYPE_CODES = [10, 11];
  * @returns {boolean}
  */
 export function isWholeApartmentIntent(state) {
-  return String(state?.apartmentType || '') === 'apartment';
+  return String(state?.apartmentType || '') === 'apartment' && !state?.extras?.housingBoth;
 }
 
 /**
@@ -82,6 +95,7 @@ export function isSharingSearchIntent(state) {
 
 /**
  * Search types from dialog intent:
+ * - housingBoth → studio–3BR plus Single/Ensuite
  * - apartment (generic) → studio–3BR pool, never Single/Ensuite
  * - sharing / room → Single+Ensuite pool (10/11), never studio–3BR
  * - out_of_budget step-down with one apartment code → keep that code (3→2→1→0)
@@ -98,6 +112,10 @@ export function coerceTypesForApartmentIntent(state, types) {
   const aptKey = String(state?.apartmentType || '');
   const oob = state?.activeScenario === 'out_of_budget' || state?.category === 'out_of_budget';
   const onlyApt = incoming.filter((t) => APARTMENT_TYPE_CODES.includes(t));
+
+  if (state?.extras?.housingBoth) {
+    return [...APARTMENT_TYPE_CODES, ...SHARING_TYPE_CODES];
+  }
 
   if (isSharingSearchIntent(state) && aptKey !== 'apartment') {
     if (aptKey === 'single_room') return [10];

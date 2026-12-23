@@ -1,7 +1,8 @@
 import olBotConfig from '../config/ol-bot.js';
 import { loadCrmHandbook } from './handbook.js';
-import { normalizeMoveInDate } from './searchApartment.js';
+import { calendarMoveInDate } from './searchApartment.js';
 import { enrichStateForLeave } from './scenarios.js';
+import { crmApartmentTypeKey } from './types.js';
 import { getBotSetting, getBotSettingJson } from './settings.js';
 
 /** @type {Map<string, Map<string, string>>} */
@@ -28,8 +29,6 @@ async function resolveWebhook(state) {
     const fromSettings = String(await getBotSetting(botId, 'crm_webhook', '')).trim();
     if (fromSettings) return fromSettings.replace(/\/+$/, '');
   }
-  const fromEnv = String(process.env.CRM_WEBHOOK || '').trim();
-  if (fromEnv) return fromEnv.replace(/\/+$/, '');
   return '';
 }
 
@@ -85,10 +84,14 @@ export function crmWritesAllowed(state) {
 export async function bitrixCall(method, params = {}, webhookBase = '') {
   const base = String(webhookBase || '').replace(/\/+$/, '');
   if (!base) throw new Error('CRM_WEBHOOK empty');
+  if (!/^https:\/\/[a-z0-9.-]+\.bitrix24\.[a-z.]+\/rest\//i.test(base)) {
+    throw new Error('CRM webhook host is not allowed');
+  }
   const res = await fetch(`${base}/${method}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
+    signal: AbortSignal.timeout(15000),
   });
   const body = await res.json().catch(() => ({}));
   if (body.error) {
@@ -193,18 +196,17 @@ export async function getDeal(dealId, webhookBase) {
 }
 
 /**
+ * Return the open-line deal already bound on state. Never creates a deal.
+ *
  * @param {import('./state.js').DialogState} state
  * @param {string} [title]
  * @returns {Promise<string|null>}
  */
 export async function ensureDeal(state, title) {
+  void title;
   if (!crmWritesAllowed(state)) return state.dealId || null;
   if (state.dealId) return String(state.dealId);
-  const webhook = await resolveWebhook(state);
-  if (!webhook) throw new Error('CRM webhook missing');
-  const id = await createDeal(webhook, title);
-  state.dealId = id;
-  return id;
+  throw new Error('Open line deal missing');
 }
 
 /**
@@ -274,7 +276,7 @@ export async function writeMoveInDate(state, moveInDateDdMmYyyy) {
   const webhook = await resolveWebhook(state);
   const fields = await resolveFields(state);
   const dealId = await ensureDeal(state, 'OL Bot move-in');
-  const normalized = normalizeMoveInDate(moveInDateDdMmYyyy);
+  const normalized = calendarMoveInDate(moveInDateDdMmYyyy);
   if (!normalized) return { ok: false, error: 'bad_date', dealId: dealId || '' };
   state.savedMoveInDate = normalized;
   state.routingMoveInDate = normalized;
@@ -300,14 +302,15 @@ export async function writeLeaveSnapshot(state) {
   /** @type {Record<string, any>} */
   const fields = {};
 
-  const apartmentType = state.apartmentType;
+  const apartmentType = crmApartmentTypeKey(state.apartmentType);
   if (apartmentType) {
     const id = await enumId(
       fieldsMap.apartmentType,
       book.apartmentType?.[apartmentType] || apartmentType,
       webhook,
     );
-    if (id) fields[fieldsMap.apartmentType] = id;
+    if (!id) throw new Error(`CRM enum not mapped: apartmentType=${apartmentType}`);
+    fields[fieldsMap.apartmentType] = id;
   }
   if (state.residents) {
     const id = await enumId(
@@ -315,7 +318,8 @@ export async function writeLeaveSnapshot(state) {
       book.residents?.[state.residents] || state.residents,
       webhook,
     );
-    if (id) fields[fieldsMap.residents] = id;
+    if (!id) throw new Error(`CRM enum not mapped: residents=${state.residents}`);
+    fields[fieldsMap.residents] = id;
   }
   if (state.stayDuration) {
     const id = await enumId(
@@ -323,7 +327,8 @@ export async function writeLeaveSnapshot(state) {
       book.stayDuration?.[state.stayDuration] || state.stayDuration,
       webhook,
     );
-    if (id) fields[fieldsMap.stayDuration] = id;
+    if (!id) throw new Error(`CRM enum not mapped: stayDuration=${state.stayDuration}`);
+    fields[fieldsMap.stayDuration] = id;
   }
   if (state.planningToMove) {
     const id = await enumId(
@@ -331,11 +336,13 @@ export async function writeLeaveSnapshot(state) {
       book.planningToMove?.[state.planningToMove] || state.planningToMove,
       webhook,
     );
-    if (id) fields[fieldsMap.planningToMove] = id;
+    if (!id) throw new Error(`CRM enum not mapped: planningToMove=${state.planningToMove}`);
+    fields[fieldsMap.planningToMove] = id;
   }
   if (state.budget != null) {
     const id = await enumId(fieldsMap.budget, budgetToLabel(state.budget, botId), webhook);
-    if (id) fields[fieldsMap.budget] = id;
+    if (!id) throw new Error(`CRM enum not mapped: budget=${state.budget}`);
+    fields[fieldsMap.budget] = id;
   }
   if (state.category) {
     const id = await enumId(
@@ -347,7 +354,7 @@ export async function writeLeaveSnapshot(state) {
   }
   let moveIn = state.savedMoveInDate || state.routingMoveInDate;
   if (moveIn) {
-    moveIn = normalizeMoveInDate(moveIn);
+    moveIn = calendarMoveInDate(moveIn);
     if (moveIn) {
       state.savedMoveInDate = moveIn;
       const d = toBitrixDate(moveIn);
@@ -436,10 +443,10 @@ export async function buildBitrixDealCardPreview(state) {
   const categoryLabel = categoryKey
     ? (book.category?.[categoryKey] || CATEGORY_BITRIX_FALLBACK[categoryKey] || categoryKey)
     : null;
-  const apartmentKey = state.apartmentType || null;
+  const apartmentKey = crmApartmentTypeKey(state.apartmentType);
   const chatStatus = state.extras?.botChatStatus || (state.statusConnected ? 'connected' : 'not_connected');
   const moveIn = state.savedMoveInDate || state.routingMoveInDate || null;
-  const moveInBitrix = moveIn ? toBitrixDate(normalizeMoveInDate(moveIn) || moveIn) : null;
+  const moveInBitrix = moveIn ? toBitrixDate(calendarMoveInDate(moveIn) || moveIn) : null;
 
   const fields = [
     await row('category', categoryKey, categoryLabel, 'category'),

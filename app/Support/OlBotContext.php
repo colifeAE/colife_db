@@ -11,7 +11,7 @@ class OlBotContext
     public const SESSION_KEY = 'ol_bot.current_slug';
 
     /**
-     * Resolve current bot from query/session, falling back to first bot.
+     * Resolve current bot from query/session. Unknown slug is 404; empty session uses the first bot.
      */
     public static function current(Request $request): OlBotBot
     {
@@ -27,6 +27,7 @@ class OlBotContext
 
                 return $bot;
             }
+            abort(404, 'Bot not found');
         }
 
         $bot = OlBotBot::query()->orderBy('id')->first();

@@ -6,6 +6,7 @@ import { detectLang } from '../lib/reply.js';
 import {
   activateScenario,
   enrichStateForLeave,
+  applyClientMoveInDate,
   hydrateStateFromText,
   isRobotOnlyMessage,
   languageSourceText,
@@ -18,23 +19,50 @@ const robot = (unit) =>
   `[B]Отправлено роботом[/B] Hello, my name is Elizabeth, I am Colife Dubai manager! We have received your apartment request from Bayut for unit ${unit} Please confirm us if we should keep your request open and continue processing it. | [Yes] | [No, thanks]`;
 
 /**
- * @param {string[]} turns
+ * @param {Date} date
+ * @returns {string}
  */
-function run(turns) {
+function isoDate(date) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+/**
+ * @param {number} days
+ * @returns {string}
+ */
+function isoPlusDays(days) {
+  const date = new Date();
+  date.setHours(0, 0, 0, 0);
+  date.setDate(date.getDate() + days);
+  return isoDate(date);
+}
+
+/**
+ * @param {string[]} turns
+ * @param {Array<string|null|undefined>} [moveInDates]
+ */
+function run(turns, moveInDates = []) {
   const state = createDialogState();
-  for (const text of turns) {
+  for (let i = 0; i < turns.length; i += 1) {
+    const text = turns[i];
     const langText = languageSourceText(text);
     const detected = langText ? detectLang(langText) : null;
     if (detected) state.language = detected;
     else if (!state.language) state.language = 'en';
-    if (!isRobotOnlyMessage(text)) hydrateStateFromText(state, text);
+    if (!isRobotOnlyMessage(text)) {
+      if (moveInDates[i]) applyClientMoveInDate(state, moveInDates[i]);
+      hydrateStateFromText(state, text);
+    }
   }
   enrichStateForLeave(state);
   return state;
 }
 
 test('feedback #1 ejari fills move-in/budget/stay, english', () => {
-  const s = run([`${robot('x')} Yes`, 'for a year , next week', '1br , 15k']);
+  const s = run(
+    [`${robot('x')} Yes`, 'for a year , next week', '1br , 15k'],
+    [null, isoPlusDays(7), null],
+  );
   assert.equal(s.language, 'en');
   assert.equal(s.extras.days_to_checkin, 7);
   assert.equal(s.budget, 15000);
@@ -63,27 +91,30 @@ test('feedback #4 out_of_budget language and fields', () => {
     'Yes',
     'english pls',
     'Want to start contract by 22 nov and 5000 max budget for 4 months monthly payement',
-  ]);
+  ], [null, null, null, expectedMoveInDdMm(22, 11)]);
   assert.equal(s.language, 'en');
   assert.equal(s.routingMoveInDate, expectedMoveInDdMm(22, 11));
   assert.equal(s.budget, 5000);
 });
 
 test('feedback #5 far date with robot unit stays on unit (not postponed)', () => {
-  const s = run([`${robot('7.1')} Yes`, '15 мая 2027']);
+  const s = run([`${robot('7.1')} Yes`, '15 мая 2027'], [null, expectedMoveInDdMm(15, 5)]);
   assert.equal(s.routingMoveInDate, expectedMoveInDdMm(15, 5));
   assert.equal(s.unitNumber, '7.1');
   assert.notEqual(s.activeScenario, 'postponed');
 });
 
 test('feedback #5b far date without unit still routes postponed', () => {
-  const s = run(['Hello', '15 мая 2027 for 6 months']);
+  const s = run(['Hello', '15 мая 2027 for 6 months'], [null, expectedMoveInDdMm(15, 5)]);
   assert.equal(s.routingMoveInDate, expectedMoveInDdMm(15, 5));
   assert.equal(s.activeScenario, 'postponed');
 });
 
 test('feedback #6 dec 29 not year 2027 when still upcoming', () => {
-  const s = run([`${robot('990.1')} Yes`, 'english please 29 dec', 'for 1 month']);
+  const s = run(
+    [`${robot('990.1')} Yes`, 'english please 29 dec', 'for 1 month'],
+    [null, expectedMoveInDdMm(29, 12), null],
+  );
   assert.equal(s.routingMoveInDate, expectedMoveInDdMm(29, 12));
   assert.equal(s.extras.leaveSnapshot.stay_duration, '1_month');
 });
@@ -94,7 +125,7 @@ test('feedback #7 nov 23 not poisoned by unit 853.1', () => {
     '23 november',
     'english 3 month',
     'for 6 month what price?',
-  ]);
+  ], [null, expectedMoveInDdMm(23, 11), null, null]);
   assert.equal(s.routingMoveInDate, expectedMoveInDdMm(23, 11));
   assert.equal(s.period, 6);
   assert.equal(s.language, 'en');
@@ -105,7 +136,7 @@ test('feedback #8 sharing master-room', () => {
     'Dubai',
     'I want to rent master-room from 25 december',
     '3 month and 4k',
-  ]);
+  ], [null, expectedMoveInDdMm(25, 12), null]);
   assert.equal(s.activeScenario, 'sharing');
   assert.equal(s.apartmentType, 'room');
   assert.equal(s.budget, 4000);
@@ -125,7 +156,7 @@ test('feedback #10 today not poisoned by unit 107.1', () => {
     'Hello',
     'want to move in today',
     'year 15k 1br',
-  ]);
+  ], [null, null, null, isoPlusDays(0), null]);
   assert.equal(s.extras.days_to_checkin, 0);
   assert.equal(s.planningToMove, 'urgent');
   assert.equal(s.activeScenario, 'urgent_move_in');
@@ -138,7 +169,7 @@ test('feedback #11 1 bedroom is not sharing', () => {
     "Hey, I'm looking for an apartment for 3 months in downtown",
     "7 december I'm looking for a room with a view so 1 bedroom I have a dog",
     '13k AED Maximum',
-  ]);
+  ], [null, expectedMoveInDdMm(7, 12), null]);
   assert.notEqual(s.activeScenario, 'sharing');
   assert.equal(s.apartmentType, '1_bedroom');
   assert.equal(s.budget, 13000);
@@ -151,7 +182,7 @@ test('feedback #12 2br and 2-3 month does not rewrite move-in', () => {
     'i want to move in on 19 november',
     'please is there an option with the same price range in marina for 2 bedroom?',
     '2-3 month 18000',
-  ]);
+  ], [null, expectedMoveInDdMm(19, 11), null, null]);
   assert.equal(s.apartmentType, '2_bedroom');
   assert.equal(s.routingMoveInDate, expectedMoveInDdMm(19, 11));
   assert.equal(s.budget, 18000);
@@ -182,7 +213,10 @@ test('feedback #13 immediate 4000 below catalog min → out_of_budget', () => {
   const state = createDialogState();
   state.extras.portalId = 1;
   for (const text of ['Need to move immediately 4000']) {
-    if (!isRobotOnlyMessage(text)) hydrateStateFromText(state, text);
+    if (!isRobotOnlyMessage(text)) {
+      applyClientMoveInDate(state, isoPlusDays(0));
+      hydrateStateFromText(state, text);
+    }
   }
   enrichStateForLeave(state);
   assert.equal(state.budget, 4000);
@@ -194,14 +228,14 @@ test('feedback #13 immediate 4000 below catalog min → out_of_budget', () => {
 
 test('asap and immediately share urgent bucket (0 days)', () => {
   setApartmentsCache([], 1);
-  const asap = run(['Need to move asap 9000']);
+  const asap = run(['Need to move asap 9000'], [isoPlusDays(0)]);
   assert.equal(asap.extras.days_to_checkin, 0);
   assert.equal(asap.planningToMove, 'urgent');
   assert.equal(asap.activeScenario, 'urgent_move_in');
 });
 
 test('move-in in N days is not short_term stay', () => {
-  const s = run(['Looking for a studio, check-in in 10 days, budget 8k']);
+  const s = run(['Looking for a studio, check-in in 10 days, budget 8k'], [isoPlusDays(10)]);
   assert.notEqual(s.activeScenario, 'short_term');
   assert.notEqual(s.category, 'short_term');
   assert.equal(s.extras.days_to_checkin, 10);

@@ -26,6 +26,7 @@ const KNOWN_SCENARIOS = [
 
 const KNOWN_SKILLS = [
     'client_notices',
+    'ignore_messages',
     'runtime_gates',
     'robot_message',
     'operator_summary',

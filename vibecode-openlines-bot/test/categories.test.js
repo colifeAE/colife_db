@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canReplaceCategory } from '../lib/categories.js';
 import { createDialogState } from '../lib/state.js';
-import { hydrateStateFromText } from '../lib/scenarios.js';
+import { applyClientMoveInDate, hydrateStateFromText } from '../lib/scenarios.js';
 import { warmTestHandbooks } from './helpers.js';
 
 warmTestHandbooks();
@@ -33,6 +33,7 @@ test('hydrate can downgrade urgent/supertarget to postponed on far move-in', () 
   state.routingMoveInDate = '18-12-2026';
   state.extras.days_to_checkin = 0;
   state.extras.postponedFromDate = '2027-04-19';
+  applyClientMoveInDate(state, '2027-05-20');
   hydrateStateFromText(state, 'actually move-in 20 May 2027', {
     postponedFromDate: '2027-04-19',
   });

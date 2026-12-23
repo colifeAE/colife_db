@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildBitrixDealCardPreview } from '../lib/crm.js';
+import { buildBitrixDealCardPreview, ensureDeal } from '../lib/crm.js';
 import { seedHandbooks } from '../lib/handbook.js';
 import { createDialogState } from '../lib/state.js';
 import { warmTestHandbooks } from './helpers.js';
@@ -36,8 +36,11 @@ test('bitrix deal card preview maps dialog state to handbook labels', async () =
   state.budget = 20000;
   state.period = 1;
   state.apartmentType = 'studio';
-  state.routingMoveInDate = '18-12-2026';
-  state.savedMoveInDate = '18-12-2026';
+  const today = new Date();
+  const todayDd = `${String(today.getDate()).padStart(2, '0')}-${String(today.getMonth() + 1).padStart(2, '0')}-${today.getFullYear()}`;
+  const todayIso = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+  state.routingMoveInDate = todayDd;
+  state.savedMoveInDate = todayDd;
   state.extras.days_to_checkin = 0;
 
   const card = await buildBitrixDealCardPreview(state);
@@ -48,7 +51,20 @@ test('bitrix deal card preview maps dialog state to handbook labels', async () =
   assert.equal(card.card['OL Bot Budget'], '20000+');
   assert.equal(card.card['OL Bot Stay Duration'], '1 month');
   assert.equal(card.card['OL Bot Planning To Move'], 'Urgent');
-  assert.equal(card.card['OL Bot Move-in Date'], '2026-12-18');
+  assert.equal(card.card['OL Bot Move-in Date'], todayIso);
   assert.match(card.display, /OL Bot Lead Category: Target/);
   assert.match(card.display, /OL Bot Budget: 20000\+/);
+
+  state.apartmentType = 'single_room';
+  const roomCard = await buildBitrixDealCardPreview(state);
+  assert.equal(roomCard.card['OL Bot Apartment Type'], 'Room');
+});
+
+test('ensureDeal never creates a missing open-line deal', async () => {
+  const state = createDialogState();
+  state.extras.sandbox = false;
+  state.extras.crmEnabled = true;
+  await assert.rejects(() => ensureDeal(state), /Open line deal missing/);
+  state.dealId = '29595';
+  assert.equal(await ensureDeal(state), '29595');
 });

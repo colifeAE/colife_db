@@ -135,8 +135,8 @@ async function runHk() {
   {
     const sessionId = sid('hk2');
     await reset(BOT, sessionId);
-    console.log('\n== HK 2) Unit 66.3 price for 5 months ==');
-    let r = await turn(BOT, sessionId, 'i want 66.3 next week');
+    console.log('\n== HK 2) Unit 42.2 price for 5 months ==');
+    let r = await turn(BOT, sessionId, 'i want 42.2 from 7 January');
     console.log(`  t1(${r.sec}s): ${r.reply.slice(0, 220).replace(/\n/g, ' | ')}`);
     console.log(`  tools: ${r.tools.join(', ') || '—'}`);
     r = await turn(BOT, sessionId, '5 month');
@@ -146,22 +146,21 @@ async function runHk() {
     r = await turn(BOT, sessionId, 'what price?');
     console.log(`  t3(${r.sec}s): ${r.reply.slice(0, 280).replace(/\n/g, ' | ')}`);
     console.log(`  tools: ${r.tools.join(', ') || '—'} handedOff=${r.handedOff}`);
-    const priced = [afterPeriod, r].find((row) => /10320|10,?320|10\s*320/i.test(row.reply)) || r;
-    const reply = priced.reply.replace(/[,\s]/g, '');
+    const priced = [afterPeriod, r].find((row) => /16400|16,?400|16\s*400/i.test(row.reply)) || r;
     let ok = true;
-    ok = check('mentions 10320 (3-5 band)', /10320|10,?320|10\s*320/i.test(priced.reply), priced.reply.slice(0, 120)) && ok;
-    ok = check('does not claim only 8720', !(/8720|8,?720/.test(reply) && !/10320|10.?320/.test(priced.reply))) && ok;
+    ok = check('mentions 16400 (4-6 band)', /16400|16,?400|16\s*400/i.test(priced.reply), priced.reply.slice(0, 120)) && ok;
     ok = check('no premature handoff after period', !afterPeriod.handedOff, `handedOff=${afterPeriod.handedOff}`) && ok;
     ok = check('follow-up price turn still answers', Boolean(r.reply.trim()) && !r.handedOff, `reply=${r.reply.slice(0, 80)} handedOff=${r.handedOff}`) && ok;
+    ok = check('no empty_reply_handoff', !/could not answer right now/i.test(`${afterPeriod.reply}\n${r.reply}`)) && ok;
     ok = check('no botId error', !r.errors.some((e) => /botId/i.test(String(e)))) && ok;
-    results.push({ name: 'hk_unit_66_3_price', ok });
+    results.push({ name: 'hk_unit_42_2_price', ok });
   }
 
   {
     const sessionId = sid('hk3');
     await reset(BOT, sessionId);
-    console.log('\n== HK 3) Single room search (not sharing_no_catalog) ==');
-    let r = await turn(BOT, sessionId, 'Looking for a single room in HKU, budget 12000 HKD, for 3 months, check-in next week');
+    console.log('\n== HK 3) Single room search (sharing catalog) ==');
+    let r = await turn(BOT, sessionId, 'Looking for a single room in HKU, budget 12000 HKD, for 3 months, check-in 28 December 2026');
     console.log(`  t1(${r.sec}s): ${r.reply.slice(0, 260).replace(/\n/g, ' | ')}`);
     console.log(`  tools: ${r.tools.join(', ') || '—'} scenario=${r.scenario} category=${r.category}`);
     if (!r.tools.includes('search_apartments') && !/colife\.hk|http/i.test(r.reply)) {
@@ -170,7 +169,7 @@ async function runHk() {
       console.log(`  tools: ${r.tools.join(', ') || '—'} scenario=${r.scenario}`);
     }
     let ok = true;
-    ok = check('scenario not sharing', r.scenario !== 'sharing', `scenario=${r.scenario}`) && ok;
+    ok = check('scenario sharing', r.scenario === 'sharing' || r.category === 'sharing', `scenario=${r.scenario} category=${r.category}`) && ok;
     ok = check('search called or links shown', r.tools.includes('search_apartments') || /colife\.hk|http/i.test(r.reply), r.tools.join(',')) && ok;
     ok = check('no sharing_no_catalog in analysis', !JSON.stringify(r.raw).includes('sharing_no_catalog')) && ok;
     results.push({ name: 'hk_single_room_search', ok });
@@ -207,28 +206,33 @@ async function runHk() {
     const sessionId = sid('hk6');
     await reset(BOT, sessionId);
     console.log('\n== HK 6) Unit + far date stays on unit (not postponed) ==');
-    const r = await turn(BOT, sessionId, 'I want unit 66.3 from 15 May 2027 for 5 months');
+    const r = await turn(BOT, sessionId, 'I want unit 42.2 from 15 May 2027 for 5 months');
     console.log(`  reply(${r.sec}s): ${r.reply.slice(0, 260).replace(/\n/g, ' | ')}`);
     console.log(`  tools: ${r.tools.join(', ') || '—'} scenario=${r.scenario}`);
     let ok = true;
     ok = check('not postponed while unit in focus', r.scenario !== 'postponed', `scenario=${r.scenario}`) && ok;
-    ok = check('addresses unit fit or offers alternatives', /66\.3|november|10320|unavailable|not (fit|available)|other option|earlier|window|max/i.test(r.reply), r.reply.slice(0, 140)) && ok;
+    ok = check('addresses unit fit or offers alternatives', /42\.2|january|16400|unavailable|not (fit|available)|other option|earlier|window|max/i.test(r.reply), r.reply.slice(0, 140)) && ok;
     results.push({ name: 'hk_unit_not_postponed', ok });
   }
 
   {
     const sessionId = sid('hk7');
     await reset(BOT, sessionId);
-    console.log('\n== HK 7) Qualify budget+period → search without area ==');
-    const r = await turn(
+    console.log('\n== HK 7) Qualify without type asks type; with type searches without area ==');
+    let r = await turn(
       BOT,
       sessionId,
-      'Looking for a place in Hong Kong, budget 15000 HKD, for 3 months, check-in next week',
+      'Looking for a place in Hong Kong, budget 15000 HKD, for 3 months, check-in 28 December 2026',
     );
-    console.log(`  reply(${r.sec}s): ${r.reply.slice(0, 260).replace(/\n/g, ' | ')}`);
+    console.log(`  t1(${r.sec}s): ${r.reply.slice(0, 260).replace(/\n/g, ' | ')}`);
     console.log(`  tools: ${r.tools.join(', ') || '—'} scenario=${r.scenario}`);
     let ok = true;
-    ok = check('search called', r.tools.includes('search_apartments'), r.tools.join(',')) && ok;
+    ok = check('no search without type', !/colife\.hk\/catalog\/tproduct/i.test(r.reply), r.tools.join(',')) && ok;
+    ok = check('asks type', /type|studio|bedroom|single|ensuite|apartment|room|тип|студи|квартир|комнат/i.test(r.reply), r.reply.slice(0, 140)) && ok;
+    r = await turn(BOT, sessionId, 'Single room please');
+    console.log(`  t2(${r.sec}s): ${r.reply.slice(0, 260).replace(/\n/g, ' | ')}`);
+    console.log(`  tools: ${r.tools.join(', ') || '—'} scenario=${r.scenario}`);
+    ok = check('search called after type', r.tools.includes('search_apartments') || /colife\.hk|http/i.test(r.reply), r.tools.join(',')) && ok;
     ok = check('does not ask area as required', !(/which area|в каком районе/i.test(r.reply) && !r.tools.includes('search_apartments'))) && ok;
     ok = check('has reply', Boolean(r.reply.trim())) && ok;
     results.push({ name: 'hk_search_without_area', ok });

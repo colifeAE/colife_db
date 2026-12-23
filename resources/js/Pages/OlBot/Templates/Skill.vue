@@ -25,7 +25,9 @@ const keyHistory = computed(() =>
 );
 
 const showFunctions = computed(() =>
-    props.scope.name !== 'operator_summary' && props.scope.name !== 'runtime_gates',
+    props.scope.name !== 'operator_summary'
+    && props.scope.name !== 'runtime_gates'
+    && props.scope.name !== 'ignore_messages',
 );
 </script>
 

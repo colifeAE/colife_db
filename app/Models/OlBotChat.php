@@ -3,7 +3,9 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use RuntimeException;
 
 class OlBotChat extends Model
 {
@@ -33,6 +35,35 @@ class OlBotChat extends Model
     ];
 
     /**
+     * Bot that owns this chat.
+     *
+     * @return BelongsTo<OlBotBot, $this>
+     */
+    public function bot(): BelongsTo
+    {
+        return $this->belongsTo(OlBotBot::class, 'bot_id');
+    }
+
+    /**
+     * Bitrix portal host for this chat's bot.
+     */
+    public function portalDomain(?string $portalDomain = null): string
+    {
+        $explicit = trim((string) $portalDomain);
+        if ($explicit !== '') {
+            return preg_replace('#^https?://#', '', $explicit) ?: $explicit;
+        }
+        $this->loadMissing('bot.portal');
+        $domain = trim((string) ($this->bot?->portal?->domain ?? ''));
+        $domain = preg_replace('#^https?://#', '', $domain) ?: '';
+        if ($domain === '') {
+            throw new RuntimeException('Portal domain missing for chat '.$this->chat_id);
+        }
+
+        return $domain;
+    }
+
+    /**
      * Absolute Bitrix deal URL if deal_id is set.
      */
     public function dealUrl(?string $portalDomain = null): ?string
@@ -41,10 +72,8 @@ class OlBotChat extends Model
         if ($dealId === '') {
             return null;
         }
-        $domain = trim((string) ($portalDomain ?: config('open_lines_source.portal_domain', 'colifepacific.bitrix24.com')));
-        $domain = preg_replace('#^https?://#', '', $domain) ?: 'colifepacific.bitrix24.com';
 
-        return 'https://'.$domain.'/crm/deal/details/'.$dealId.'/';
+        return 'https://'.$this->portalDomain($portalDomain).'/crm/deal/details/'.$dealId.'/';
     }
 
     /**
@@ -56,10 +85,8 @@ class OlBotChat extends Model
         if ($dialogId === '') {
             return null;
         }
-        $domain = trim((string) ($portalDomain ?: config('open_lines_source.portal_domain', 'colifepacific.bitrix24.com')));
-        $domain = preg_replace('#^https?://#', '', $domain) ?: 'colifepacific.bitrix24.com';
 
-        return 'https://'.$domain.'/online/?IM_DIALOG='.rawurlencode($dialogId);
+        return 'https://'.$this->portalDomain($portalDomain).'/online/?IM_DIALOG='.rawurlencode($dialogId);
     }
 
     protected function casts(): array

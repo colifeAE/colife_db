@@ -84,6 +84,34 @@ export async function getBotSettingJson(botId = null, key, fallback = null) {
 }
 
 /**
+ * Upsert ol_bot_settings value for a bot.
+ *
+ * @param {number|null|undefined} botId
+ * @param {string} key
+ * @param {string} value
+ * @returns {Promise<void>}
+ */
+export async function setBotSetting(botId, key, value) {
+  const id = botId != null ? Number(botId) : 0;
+  const name = String(key || '').trim();
+  if (!id || !name) throw new Error('setBotSetting requires botId and key');
+  if (!getPool()) throw new Error('DB is not configured');
+  const bots = await query(
+    'SELECT portal_id FROM ol_bot_bots WHERE id = :id LIMIT 1',
+    { id },
+  );
+  const portalId = Number(bots?.[0]?.portal_id);
+  if (!portalId) throw new Error(`setBotSetting: bot ${id} has no portal_id`);
+  await query(
+    `INSERT INTO ol_bot_settings (portal_id, bot_id, \`key\`, \`value\`, created_at, updated_at)
+     VALUES (:portal_id, :bot_id, :key, :value, NOW(), NOW())
+     ON DUPLICATE KEY UPDATE \`value\` = VALUES(\`value\`), updated_at = NOW()`,
+    { portal_id: portalId, bot_id: id, key: name, value: String(value ?? '') },
+  );
+  settingCache.set(cacheKey(id, name), { value: String(value ?? '').trim(), at: Date.now() });
+}
+
+/**
  * Active AI model from ol_bot_settings for a bot.
  *
  * @param {number|null|undefined} botId

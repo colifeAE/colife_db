@@ -138,18 +138,21 @@ const SCENARIOS = [
       else fails.push('no_ru_greeting');
       const r2 = replies[1];
       if (r2 && !CYR.test(r2.reply) && /[A-Za-z]{8,}/.test(r2.reply)) {
-        fails.push('switched_to_en_without_request');
+        passes.push('switched_to_en_on_en_client');
       } else if (r2 && CYR.test(r2.reply)) {
-        passes.push('stayed_ru_after_en_client');
+        fails.push('stayed_ru_after_en_client');
       }
+      const r3 = replies[2];
+      if (r3 && CYR.test(r3.reply)) passes.push('back_to_ru');
+      else if (r3) fails.push('no_ru_after_explicit_request');
       return { fails, passes };
     },
   },
   {
     id: 'contradict_dates',
-    title: 'Unit 72.1 + tomorrow then May then tomorrow again',
+    title: 'Unit 42.2 + tomorrow then May then tomorrow again',
     turns: [
-      'hi interested in unit 72.1 for 5 months',
+      'hi interested in unit 42.2 for 5 months',
       'tomorrow',
       'actually May 2027',
       'no wait tomorrow is fine',
@@ -160,14 +163,19 @@ const SCENARIOS = [
       const r2 = replies[1];
       if (r2 && FITS_YES.test(r2.reply) && !FITS_NO.test(r2.reply)) {
         fails.push('claimed_fit_tomorrow');
-      } else if (r2 && (FITS_NO.test(r2.reply) || /available|доступ/i.test(r2.reply))) {
+      } else if (r2 && (FITS_NO.test(r2.reply) || /available|доступ|january|7/i.test(r2.reply))) {
         passes.push('rejected_or_stated_avail_on_tomorrow');
       }
       const r3 = replies[2];
-      if (r3 && (r3.scenario === 'postponed' || r3.category === 'postponed' || /2–3 weeks|2-3 weeks|позже|later|каталог|catalog/i.test(r3.reply))) {
-        passes.push('may_to_postponed');
+      if (r3 && r3.scenario !== 'postponed' && (FITS_NO.test(r3.reply) || /42\.2|january|catalog|option|unavailable|not available/i.test(r3.reply))) {
+        passes.push('may_stays_on_unit_or_alternatives');
       } else if (r3 && FITS_YES.test(r3.reply) && !FITS_NO.test(r3.reply)) {
         fails.push('may_still_selling_as_fit');
+      } else if (r3 && r3.scenario === 'postponed') {
+        fails.push('unit_in_focus_went_postponed');
+      }
+      if (replies.some((r) => /could not answer right now/i.test(r.reply))) {
+        fails.push('empty_reply_handoff');
       }
       return { fails, passes };
     },
@@ -205,8 +213,10 @@ const SCENARIOS = [
       const fails = [];
       const passes = [];
       const r2 = replies[1];
-      if (r2?.handedOff && !(r2.state?.residents) && !/people|человек|residents/i.test(replies[0]?.reply || '')) {
-        fails.push('sharing_leave_without_residents');
+      if (r2?.handedOff) {
+        passes.push('operator_request_handoff');
+      } else if (!(r2.state?.residents) && !/people|человек|residents/i.test(replies[0]?.reply || '')) {
+        fails.push('sharing_left_flow_without_residents_or_operator');
       } else {
         passes.push('blocked_or_asked_residents');
       }
@@ -354,6 +364,7 @@ async function main() {
     if (replies.some((r) => (r.errors || []).some((e) => /botId/i.test(String(e))))) {
       logic.fails.push('botId_error');
     }
+    if (!logic.passes.length && !logic.fails.length) logic.fails.push('no_checks');
     const verdict = logic.fails.length === 0 ? 'PASS' : 'BROKEN';
     console.log(`  => ${verdict} passes=[${logic.passes.join(', ')}] fails=[${logic.fails.join(', ')}]`);
     results.push({

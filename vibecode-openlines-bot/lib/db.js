@@ -51,3 +51,27 @@ export async function query(sql, params = {}) {
   const [rows] = await db.execute(sql, params);
   return rows;
 }
+
+/**
+ * Run work on one connection inside a transaction.
+ *
+ * @template T
+ * @param {(conn: import('mysql2/promise').PoolConnection) => Promise<T>} fn
+ * @returns {Promise<T>}
+ */
+export async function withTransaction(fn) {
+  const db = getPool();
+  if (!db) throw new Error('DB is not configured');
+  const conn = await db.getConnection();
+  try {
+    await conn.beginTransaction();
+    const result = await fn(conn);
+    await conn.commit();
+    return result;
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally {
+    conn.release();
+  }
+}

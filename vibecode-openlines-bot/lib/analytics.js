@@ -1,6 +1,67 @@
 import { getPool, query } from './db.js';
 import { detectLangFromTranscript } from './reply.js';
-import { rememberShownCatalogFromText } from './searchApartment.js';
+import { looksLikePostponedNotice, looksLikeShortTermNotice } from './scenarios.js';
+import { rememberShownCatalogFromText, upcomingClientMoveInDate } from './searchApartment.js';
+
+/**
+ * Qualify filters snapshot for turn meta / restore.
+ *
+ * @param {import('./state.js').DialogState|null|undefined} state
+ * @returns {{ budget: number|null, period: number|null, types: number[], area: string[], routingMoveInDate: string|null }}
+ */
+export function qualifyFiltersFromState(state) {
+  return {
+    budget: state?.budget ?? null,
+    period: state?.period ?? null,
+    types: Array.isArray(state?.types) ? state.types : [],
+    area: Array.isArray(state?.area) ? state.area : [],
+    routingMoveInDate: upcomingClientMoveInDate(state?.routingMoveInDate || state?.savedMoveInDate) || null,
+    apartmentType: state?.apartmentType || null,
+    residents: state?.residents || null,
+    unitNumber: state?.unitNumber || null,
+    unitLookupStatus: state?.unitLookupStatus || null,
+    searchAttempts: Number(state?.searchAttempts) || 0,
+    emptySearchMisses: Number(state?.extras?.emptySearchMisses) || 0,
+    shownLinks: Array.isArray(state?.shownLinks) ? state.shownLinks : [],
+  };
+}
+
+/**
+ * Restore qualify filters saved on a previous turn.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {object|null|undefined} meta
+ * @returns {void}
+ */
+export function applyPersistedQualifyFilters(state, meta) {
+  const filters = meta?.filters;
+  if (!state || !filters || typeof filters !== 'object') return;
+  const moveIn = upcomingClientMoveInDate(filters.routingMoveInDate);
+  if (moveIn) {
+    state.routingMoveInDate = moveIn;
+    state.savedMoveInDate = moveIn;
+  }
+  if (Number(filters.budget) > 0) state.budget = Number(filters.budget);
+  if (Number(filters.period) > 0) state.period = Number(filters.period);
+  if (Array.isArray(filters.types) && filters.types.length) {
+    state.types = filters.types.map(Number).filter((n) => Number.isFinite(n));
+  }
+  if (Array.isArray(filters.area) && filters.area.length) {
+    state.area = filters.area.map(String);
+  }
+  if (filters.apartmentType) state.apartmentType = String(filters.apartmentType);
+  if (filters.residents) state.residents = String(filters.residents);
+  if (filters.unitNumber) state.unitNumber = String(filters.unitNumber);
+  if (filters.unitLookupStatus) state.unitLookupStatus = String(filters.unitLookupStatus);
+  if (Number(filters.searchAttempts) > 0) state.searchAttempts = Number(filters.searchAttempts);
+  if (Number(filters.emptySearchMisses) > 0) {
+    state.extras = state.extras || {};
+    state.extras.emptySearchMisses = Number(filters.emptySearchMisses);
+  }
+  if (Array.isArray(filters.shownLinks) && filters.shownLinks.length) {
+    state.shownLinks = filters.shownLinks.map(String);
+  }
+}
 
 /**
  * @param {object} row
@@ -120,6 +181,53 @@ export async function persistSandboxTurn(payload) {
 }
 
 /**
+ * Persist one live user/assistant turn into ol_bot_messages.
+ *
+ * @param {{
+ *   chatId: string,
+ *   dialogId: string,
+ *   userText?: string,
+ *   assistantText?: string,
+ *   responseSec?: number|null,
+ *   credits?: number,
+ *   meta?: object|null,
+ *   persistUser?: boolean,
+ * }} payload
+ * @returns {Promise<void>}
+ */
+export async function persistLiveTurn(payload) {
+  if (!getPool()) return;
+  const chatId = String(payload.chatId || '');
+  const dialogId = String(payload.dialogId || '');
+  if (!chatId) return;
+  const now = new Date().toISOString().slice(0, 19).replace('T', ' ');
+  if (payload.persistUser !== false) {
+    await insertMessage({
+      chat_id: chatId,
+      dialog_id: dialogId,
+      role: 'user',
+      body: String(payload.userText || '').slice(0, 5000),
+      response_sec: null,
+      credits: 0,
+      meta_json: null,
+      created_at: now,
+    });
+  }
+  if (payload.assistantText != null) {
+    await insertMessage({
+      chat_id: chatId,
+      dialog_id: dialogId,
+      role: 'assistant',
+      body: String(payload.assistantText || '').slice(0, 5000),
+      response_sec: payload.responseSec == null ? null : Number(payload.responseSec),
+      credits: Number(payload.credits) || 0,
+      meta_json: payload.meta ? JSON.stringify(payload.meta) : null,
+      created_at: now,
+    });
+  }
+}
+
+/**
  * @param {object} row
  * @returns {Promise<void>}
  */
@@ -142,41 +250,56 @@ export async function insertMessage(row) {
  * @param {import('./state.js').DialogState} state
  * @returns {Promise<boolean>}
  */
-export async function restoreDialogFromDb(dialogId, chatId, state) {
+export async function restoreDialogFromDb(dialogId, chatId, state, botDbId = null) {
   if (!getPool() || !state || state.extras?.restoredFromDb) return false;
   state.extras = state.extras || {};
-  state.extras.restoredFromDb = true;
 
   const dialogKey = String(dialogId || '');
   const chatKey = chatId != null && chatId !== ''
     ? String(chatId)
     : dialogKey.replace(/^chat/i, '');
   if (!dialogKey && !chatKey) return false;
+  const botId = Number(botDbId);
+  const botFilter = Number.isFinite(botId) && botId > 0 ? botId : null;
 
   try {
     const chats = await query(
-      `SELECT deal_id, category, escalated, tags, credits
+      `SELECT chat_id, dialog_id, deal_id, category, escalated, tags, credits
        FROM ol_bot_chats
-       WHERE chat_id = :chat_id OR dialog_id = :dialog_id
+       WHERE (chat_id = :chat_id OR dialog_id = :dialog_id)
+         AND (:bot_id IS NULL OR bot_id = :bot_id)
        ORDER BY id DESC
        LIMIT 1`,
-      { chat_id: chatKey, dialog_id: dialogKey },
+      { chat_id: chatKey, dialog_id: dialogKey, bot_id: botFilter },
     );
     const chat = Array.isArray(chats) ? chats[0] : null;
     if (chat?.deal_id) state.dealId = String(chat.deal_id);
     if (chat?.category) state.category = String(chat.category);
-    if (chat?.tags && !state.activeScenario) state.activeScenario = String(chat.tags);
+    const tag = String(chat?.tags || '').trim();
+    if (
+      tag
+      && !state.activeScenario
+      && !['target', 'supertarget', 'no_information', 'out_of_budget'].includes(tag)
+    ) {
+      state.activeScenario = tag;
+    }
     if (Number(chat?.escalated) === 1) state.handedOff = true;
 
-    const rows = await query(
-      `SELECT role, body
+    const messageChatKey = chat?.chat_id ? String(chat.chat_id) : chatKey;
+    const messageDialogKey = chat?.dialog_id ? String(chat.dialog_id) : dialogKey;
+    const rowsDesc = await query(
+      `SELECT role, body, meta_json
        FROM ol_bot_messages
-       WHERE chat_id = :chat_id OR dialog_id = :dialog_id
-       ORDER BY id ASC
+       WHERE chat_id = :chat_id AND dialog_id = :dialog_id
+       ORDER BY id DESC
        LIMIT 60`,
-      { chat_id: chatKey, dialog_id: dialogKey },
+      { chat_id: messageChatKey, dialog_id: messageDialogKey },
     );
-    if (!Array.isArray(rows) || !rows.length) return Boolean(chat);
+    const rows = Array.isArray(rowsDesc) ? [...rowsDesc].reverse() : [];
+    if (!rows.length) {
+      state.extras.restoredFromDb = true;
+      return Boolean(chat);
+    }
 
     if (!state.transcript.length) {
       for (const row of rows) {
@@ -190,6 +313,22 @@ export async function restoreDialogFromDb(dialogId, chatId, state) {
       }
     }
 
+    let attachmentAsks = 0;
+    for (const row of rows) {
+      let meta = row.meta_json;
+      if (typeof meta === 'string' && meta) {
+        meta = JSON.parse(meta);
+      }
+      applyPersistedQualifyFilters(state, meta);
+      const tag = String(meta?.safety_tag || '');
+      if (tag === 'early_attachment_ask' || tag === 'image_cannot_analyze') {
+        attachmentAsks += 1;
+      }
+    }
+    if (attachmentAsks > 0) {
+      state.attachmentAskCount = Math.max(Number(state.attachmentAskCount) || 0, attachmentAsks);
+    }
+
     for (const line of state.transcript) {
       rememberShownCatalogFromText(state, line);
     }
@@ -197,31 +336,40 @@ export async function restoreDialogFromDb(dialogId, chatId, state) {
     if (!state.language) {
       state.language = detectLangFromTranscript(state.transcript);
     }
-    if (state.activeScenario === 'short_term' || state.category === 'short_term') {
-      const alreadyAsked = state.transcript.some(
-        (line) => /^Bot: /i.test(String(line))
-          && /(?:минимальн\p{L}*\s+срок|minimum\s+stay|30\s*days|от\s*30)/iu.test(String(line)),
-      );
-      if (alreadyAsked) {
-        state.extras.shortTermNoticeSent = true;
-      }
+    const alreadyAsked = state.transcript.some(
+      (line) => /^Bot: /i.test(String(line)) && looksLikeShortTermNotice(String(line).replace(/^Bot:\s*/i, '')),
+    );
+    if (alreadyAsked) {
+      state.extras.shortTermNoticeSent = true;
     }
-    if (state.activeScenario === 'postponed' || state.category === 'postponed') {
-      const alreadyAsked = state.transcript.some(
-        (line) => /^Bot: /i.test(String(line))
-          && /бронирован\p{L}*\s+становится\s+доступн|booking becomes available|можете ли заехать раньше|can you move in before/iu.test(
-            String(line),
-          ),
-      );
-      if (alreadyAsked) {
-        state.extras.postponedNoticeSent = true;
+    const postponedAsked = state.transcript.some(
+      (line) => /^Bot: /i.test(String(line))
+        && looksLikePostponedNotice(String(line).replace(/^Bot:\s*/i, '')),
+    );
+    if (postponedAsked) {
+      state.extras.postponedNoticeSent = true;
+    }
+    const qualifyFlexOffered = rows.some((row) => {
+      let meta = row.meta_json;
+      if (typeof meta === 'string' && meta) {
+        meta = JSON.parse(meta);
       }
+      return String(meta?.safety_tag || '') === 'qualify_flex_offer';
+    });
+    if (qualifyFlexOffered) {
+      state.extras.qualifyFlexOffered = true;
+      state.extras.qualifyFlexOffer = true;
     }
 
     state.introduced = true;
     state.statusConnected = true;
+    state.extras.restoredFromDb = true;
     return true;
-  } catch {
+  } catch (err) {
+    console.error('restoreDialogFromDb failed', {
+      dialogId: dialogKey,
+      error: err instanceof Error ? err.message : String(err),
+    });
     return false;
   }
 }

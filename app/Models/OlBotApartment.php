@@ -27,6 +27,7 @@ class OlBotApartment extends Model
         'price',
         'price_variants_json',
         'text_body',
+        'is_test',
         'synced_at',
     ];
 
@@ -35,6 +36,7 @@ class OlBotApartment extends Model
         return [
             'price' => 'float',
             'price_variants_json' => 'array',
+            'is_test' => 'boolean',
             'synced_at' => 'datetime',
         ];
     }

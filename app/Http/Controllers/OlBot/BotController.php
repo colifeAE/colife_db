@@ -44,7 +44,10 @@ class BotController extends Controller
         }
         OlBotContext::select($request, $bot);
 
-        $redirect = (string) $request->input('redirect', route('ol-bot.bots'));
+        $redirect = (string) $request->input('redirect', route('ol-bot.bots', absolute: false));
+        if (! str_starts_with($redirect, '/ol-bot')) {
+            $redirect = route('ol-bot.bots', absolute: false);
+        }
 
         return redirect()->to($redirect)->with('status', 'Bot: '.$bot->name);
     }
@@ -81,7 +84,7 @@ class BotController extends Controller
             'name' => $data['name'],
             'bitrix_bot_id' => $data['bitrix_bot_id'],
             'openline_id' => $data['openline_id'] ?? null,
-            'enabled' => (bool) ($data['enabled'] ?? true),
+            'enabled' => (bool) ($data['enabled'] ?? false),
             'crm_enabled' => (bool) ($data['crm_enabled'] ?? false),
         ]);
 
@@ -91,7 +94,10 @@ class BotController extends Controller
             'ai_model',
             (string) config('ol_bot.ai_model', 'bitrix/bitrixgpt-5.5-thinking'),
         );
-        OlBotSetting::setValue($botId, 'scenario_keys', json_encode(OlBotCatalogDefaults::SCENARIOS));
+        $scenarios = $data['portal_code'] === 'hk'
+            ? OlBotCatalogDefaults::HK_SCENARIOS
+            : OlBotCatalogDefaults::SCENARIOS;
+        OlBotSetting::setValue($botId, 'scenario_keys', json_encode($scenarios));
         OlBotSetting::setValue($botId, 'skill_keys', json_encode(OlBotCatalogDefaults::SKILLS));
         OlBotSetting::setValue($botId, 'tool_keys', json_encode(OlBotCatalogDefaults::TOOLS));
         OlBotContext::select($request, $bot);

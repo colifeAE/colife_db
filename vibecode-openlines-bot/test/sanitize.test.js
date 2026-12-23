@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { sanitizeClientText } from '../lib/scenarios.js';
+import {
+  clientNoticeKeyFromText,
+  looksLikeTechnicalClientText,
+  prepareClientAnswer,
+  sanitizeClientText,
+} from '../lib/scenarios.js';
 
 test('formats apartment list with newlines and BBCode links', () => {
   const raw =
@@ -11,6 +16,14 @@ test('formats apartment list with newlines and BBCode links', () => {
   assert.match(out, /\n2\. /);
   assert.match(out, /\n\nРассматриваете/);
   assert.equal(out.includes(']('), false);
+});
+
+test('keeps the next paragraph after a bare catalog URL', () => {
+  const out = sanitizeClientText(
+    '1. Single Room\nhttps://colife.hk/tproduct/1-room\n\nMove-in: 31-12-2026\nDoes this work for you?',
+  );
+  assert.match(out, /\[url=https:\/\/colife\.hk\/tproduct\/1-room\]/);
+  assert.match(out, /\[\/url\]\s*\n\nMove-in: 31-12-2026/);
 });
 
 test('wraps bare https URLs in Bitrix BBCode', () => {
@@ -46,4 +59,11 @@ test('repairs nested broken apartment BBCode links', () => {
   );
   assert.equal(out.includes('[/url[/url]]'), false);
   assert.equal(out.includes('pun.]'), false);
+});
+
+test('technical notice keys and tool names never go to the client', () => {
+  assert.equal(clientNoticeKeyFromText('skill:client_notices#handoff'), 'handoff');
+  assert.equal(looksLikeTechnicalClientText('skill:client_notices#handoff'), true);
+  assert.equal(prepareClientAnswer('skill:client_notices#handoff', 'en'), '');
+  assert.equal(looksLikeTechnicalClientText('Connecting a Colife specialist.'), false);
 });

@@ -21,9 +21,18 @@ class AnalyticsController extends Controller
     public function index(Request $request, OlBotAnalytics $analytics, OlBotAlaioQuota $alaioQuota): Response
     {
         $bot = OlBotContext::current($request);
-        $tab = $request->string('tab')->toString() ?: 'chats';
+        $user = $request->user();
+        $canAnalytics = $user !== null && $user->can('ol-bot.analytics');
+        $canCatalog = $user !== null && $user->can('ol-bot.catalog');
+        $tab = $request->string('tab')->toString() ?: ($canAnalytics ? 'chats' : 'catalog');
         if (! in_array($tab, ['chats', 'weekly', 'catalog', 'quota'], true)) {
-            $tab = 'chats';
+            $tab = $canAnalytics ? 'chats' : 'catalog';
+        }
+        if ($tab === 'catalog' && ! $canCatalog) {
+            abort(403);
+        }
+        if ($tab !== 'catalog' && ! $canAnalytics) {
+            abort(403);
         }
 
         $page = max(1, (int) $request->input('page', 1));
@@ -64,6 +73,7 @@ class AnalyticsController extends Controller
             'catalogCount' => OlBotApartment::query()->where('portal_id', $bot->portal_id)->count(),
             'quotaReport' => $quotaReport,
             'localUsage' => $localUsage,
+            'aiModel' => $alaioQuota->activeModel((int) $bot->id),
             'currentBot' => $bot->toSwitcherArray(),
             'bots' => OlBotContext::switcherList(),
         ]);
@@ -72,16 +82,18 @@ class AnalyticsController extends Controller
     /**
      * Single chat transcript.
      */
-    public function show(Request $request, string $chatId): Response
+    public function show(Request $request, string $chatId, OlBotAlaioQuota $alaioQuota): Response
     {
         $bot = OlBotContext::current($request);
         $chat = OlBotChat::query()
+            ->with('bot.portal')
             ->where('chat_id', $chatId)
             ->where('bot_id', $bot->id)
             ->where('is_sandbox', false)
             ->firstOrFail();
         $messages = OlBotMessage::query()
             ->where('chat_id', $chatId)
+            ->where('dialog_id', $chat->dialog_id)
             ->orderBy('id')
             ->get();
 
@@ -91,6 +103,7 @@ class AnalyticsController extends Controller
                 'open_line_url' => $chat->openLineUrl(),
             ]),
             'messages' => $messages,
+            'aiModel' => $alaioQuota->activeModel((int) $bot->id),
             'currentBot' => $bot->toSwitcherArray(),
             'bots' => OlBotContext::switcherList(),
         ]);

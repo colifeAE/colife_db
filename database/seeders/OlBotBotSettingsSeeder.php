@@ -24,7 +24,9 @@ class OlBotBotSettingsSeeder extends Seeder
 
         foreach ($bots as $bot) {
             $botId = (int) $bot->id;
-            OlBotSetting::setValue($botId, 'skill_keys', json_encode(OlBotCatalogDefaults::SKILLS));
+            if (! OlBotSetting::getValue($botId, 'skill_keys')) {
+                OlBotSetting::setValue($botId, 'skill_keys', json_encode(OlBotCatalogDefaults::SKILLS));
+            }
             $this->command?->info("skill_keys ensured for {$bot->slug}");
         }
 
@@ -48,8 +50,12 @@ class OlBotBotSettingsSeeder extends Seeder
             'non_target',
         ];
 
-        OlBotSetting::setValue($botId, 'scenario_keys', json_encode($scenarioKeys));
-        OlBotSetting::setValue($botId, 'catalog_url', 'https://colife.hk/catalog');
+        if (! OlBotSetting::getValue($botId, 'scenario_keys')) {
+            OlBotSetting::setValue($botId, 'scenario_keys', json_encode($scenarioKeys));
+        }
+        if (! OlBotSetting::getValue($botId, 'catalog_url')) {
+            OlBotSetting::setValue($botId, 'catalog_url', 'https://colife.hk/catalog');
+        }
 
         $scopeToolMap = [
             'scenario:short_term' => ['qualify_lead', 'leave_chat', 'set_wikibot_in_chat_status', 'set_move_in_date'],

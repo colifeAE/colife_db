@@ -14,9 +14,12 @@ import { convertPriceVariants, getPriceToCheck } from '../lib/searchApartment.js
 import {
   buildUnitQuote,
   ensureUnitCatalogLookup,
+  executeTool,
+  findByUnitNumber,
   searchFiltersReady,
 } from '../lib/tools.js';
 import { createDialogState } from '../lib/state.js';
+import { coerceTypesForApartmentIntent } from '../lib/types.js';
 
 const fixturesDir = join(dirname(fileURLToPath(import.meta.url)), 'fixtures');
 const hkSource = { name: 'catalog', rentType: 'R2R', category: 'A', priceUnit: 'month' };
@@ -127,6 +130,16 @@ test('fixture AE studio: Contract period + NEW falls back to Available from', ()
   assert.equal(getPriceToCheck(convertPriceVariants(item), 6), 6199);
 });
 
+test('findByUnitNumber matches exact uid or unit, not uid substring', () => {
+  const apartments = [
+    { uid: '491004751743', unitNumber: '51.1', sku: '51.1', title: 'Single Room Sands Building', isTest: false },
+    { uid: '100', unitNumber: '17.1', sku: '17.1', title: 'Single Room 17.1', isTest: false },
+  ];
+  assert.equal(findByUnitNumber('17', apartments), null);
+  assert.equal(findByUnitNumber('17.1', apartments)?.unitNumber, '17.1');
+  assert.equal(findByUnitNumber('51.1', apartments)?.uid, '491004751743');
+});
+
 test('ensureUnitCatalogLookup resolves unit before routing; searchFiltersReady', () => {
   const product = loadFixture('tilda-hk-72-1.json');
   const item = normalizeCatalogProduct(product, hkSource);
@@ -145,6 +158,7 @@ test('ensureUnitCatalogLookup resolves unit before routing; searchFiltersReady',
   const searchState = createDialogState();
   searchState.budget = 12000;
   searchState.period = 3;
+  searchState.routingMoveInDate = '15-01-2027';
   assert.equal(searchFiltersReady(searchState), false);
   searchState.types = [10];
   assert.equal(searchFiltersReady(searchState), true);
@@ -157,5 +171,31 @@ test('ensureUnitCatalogLookup resolves unit before routing; searchFiltersReady',
   searchState.apartmentType = 'room';
   searchState.activeScenario = 'sharing';
   searchState.category = 'sharing';
-  assert.equal(searchFiltersReady(searchState), false);
+  searchState.routingMoveInDate = '15-01-2027';
+  assert.equal(searchFiltersReady(searchState), true);
+});
+
+test('confirmed catalog unit blocks search_apartments', async () => {
+  const product = loadFixture('tilda-hk-72-1.json');
+  const item = normalizeCatalogProduct(product, hkSource);
+  setApartmentsCache([item], 2);
+  const state = createDialogState();
+  state.extras.portalId = 2;
+  state.unitNumber = '72.1';
+  state.unitLookupStatus = 'found';
+  state.budget = 12000;
+  state.period = 5;
+  state.savedMoveInDate = '15-05-2027';
+  state.routingMoveInDate = '15-05-2027';
+  state.apartmentType = 'room';
+  state.types = [11];
+  const hit = await executeTool(state, 'search_apartments', { price: 12000, period: 5 }, { pendingAnswers: [] });
+  assert.equal(hit.error, 'unit_in_focus');
+});
+
+test('housingBoth searches apartment and room pools together', () => {
+  const state = createDialogState();
+  state.apartmentType = 'apartment';
+  state.extras.housingBoth = true;
+  assert.deepEqual(coerceTypesForApartmentIntent(state, []), [0, 1, 2, 3, 10, 11]);
 });

@@ -3,9 +3,9 @@ import { Link, router } from '@inertiajs/vue3';
 import { computed, ref, watch } from 'vue';
 import OlBotLayout from './OlBotLayout.vue';
 import BotSwitcher from './components/BotSwitcher.vue';
+import CreditsCost from './components/CreditsCost.vue';
 import { useOlBotI18n } from './composables/useOlBotI18n';
-import { formatCredits } from './utils/credits';
-
+import { creditsCost } from './utils/credits';
 
 const props = defineProps({
     tab: { type: String, default: 'chats' },
@@ -21,6 +21,7 @@ const props = defineProps({
     catalogCount: { type: Number, default: 0 },
     quotaReport: { type: Object, default: null },
     localUsage: { type: Object, default: null },
+    aiModel: { type: String, default: null },
     currentBot: { type: Object, default: null },
     bots: { type: Array, default: () => [] },
 });
@@ -182,6 +183,12 @@ const fmtUsd = (value) => {
     return `$${Number(value).toFixed(2)}`;
 };
 
+/**
+ * @param {unknown} value
+ * @returns {string}
+ */
+const fmtCredits = (value) => creditsCost(value)?.creditsShown ?? '—';
+
 const usage = computed(() => props.quotaReport?.usage || null);
 const quota = computed(() => props.quotaReport?.quota || null);
 </script>
@@ -193,6 +200,7 @@ const quota = computed(() => props.quotaReport?.quota || null);
         :active-key="activeKey"
     >
         <div v-if="tab === 'chats'" class="space-y-3">
+            <p class="ui-muted text-sm">{{ t('creditsHint') }}</p>
             <div class="flex flex-wrap items-center gap-2">
                 <BotSwitcher :bots="bots" :current-bot="currentBot" :redirect="switcherRedirect" />
                 <form class="flex min-w-0 flex-1 flex-wrap items-center gap-2" @submit.prevent="submitSearch">
@@ -231,7 +239,8 @@ const quota = computed(() => props.quotaReport?.quota || null);
                             <th class="px-3 py-2.5">Max</th>
                             <th class="px-3 py-2.5">Esc</th>
                             <th class="px-3 py-2.5">Reason</th>
-                            <th class="px-3 py-2.5">Credits</th>
+                            <th class="px-3 py-2.5">{{ t('colCredits') }}</th>
+                            <th class="px-3 py-2.5">{{ t('colCostChat') }}</th>
                             <th class="px-3 py-2.5">Tags</th>
                             <th class="px-3 py-2.5">Analysis</th>
                         </tr>
@@ -280,7 +289,10 @@ const quota = computed(() => props.quotaReport?.quota || null);
                                 <div class="text-ink">{{ chat.escalate_reason || '—' }}</div>
                                 <div class="text-[11px] text-ink-muted">{{ chat.escalate_bucket || '' }}</div>
                             </td>
-                            <td class="px-3 py-2.5 text-ink whitespace-nowrap">{{ formatCredits(chat.credits) }}</td>
+                            <td class="px-3 py-2.5 text-ink whitespace-nowrap">{{ fmtCredits(chat.credits) }}</td>
+                            <td class="px-3 py-2.5 text-ink whitespace-nowrap">
+                                <CreditsCost :credits="chat.credits" :model="aiModel" :show-credits="false" />
+                            </td>
                             <td class="px-3 py-2.5 text-ink">{{ chat.tags || chat.category || '—' }}</td>
                             <td class="px-3 py-2.5">
                                 <Link
@@ -291,7 +303,7 @@ const quota = computed(() => props.quotaReport?.quota || null);
                             </td>
                         </tr>
                         <tr v-if="chats.length === 0">
-                            <td colspan="11" class="px-3 py-10 text-center text-sm text-ink-muted">No chats</td>
+                            <td colspan="12" class="px-3 py-10 text-center text-sm text-ink-muted">No chats</td>
                         </tr>
                     </tbody>
                 </table>
@@ -304,6 +316,7 @@ const quota = computed(() => props.quotaReport?.quota || null);
         </div>
 
         <div v-else-if="tab === 'weekly'" class="space-y-3">
+            <p class="ui-muted text-sm">{{ t('creditsHint') }}</p>
             <div class="flex flex-wrap items-center gap-2">
                 <BotSwitcher :bots="bots" :current-bot="currentBot" :redirect="switcherRedirect" />
             </div>
@@ -320,7 +333,8 @@ const quota = computed(() => props.quotaReport?.quota || null);
                             <th class="px-3 py-2.5">Unknown</th>
                             <th class="px-3 py-2.5">User req</th>
                             <th class="px-3 py-2.5">Rule</th>
-                            <th class="px-3 py-2.5">Credits</th>
+                            <th class="px-3 py-2.5">{{ t('colCredits') }}</th>
+                            <th class="px-3 py-2.5">{{ t('colCostWeek') }}</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -338,10 +352,13 @@ const quota = computed(() => props.quotaReport?.quota || null);
                             <td class="px-3 py-2.5 text-ink">{{ row.escalate_unknown }}</td>
                             <td class="px-3 py-2.5 text-ink">{{ row.escalate_user_requested }}</td>
                             <td class="px-3 py-2.5 text-ink">{{ row.escalate_rule }}</td>
-                            <td class="px-3 py-2.5 text-ink whitespace-nowrap">{{ formatCredits(row.credits) }}</td>
+                            <td class="px-3 py-2.5 text-ink whitespace-nowrap">{{ fmtCredits(row.credits) }}</td>
+                            <td class="px-3 py-2.5 text-ink whitespace-nowrap">
+                                <CreditsCost :credits="row.credits" :model="aiModel" :chats="row.chats" :show-credits="false" />
+                            </td>
                         </tr>
                         <tr v-if="weekly.length === 0">
-                            <td colspan="10" class="px-3 py-10 text-center text-sm text-ink-muted">No weekly data</td>
+                            <td colspan="11" class="px-3 py-10 text-center text-sm text-ink-muted">No weekly data</td>
                         </tr>
                     </tbody>
                 </table>
@@ -397,7 +414,13 @@ const quota = computed(() => props.quotaReport?.quota || null);
                             class="border-t border-line transition hover:bg-surface-muted/60"
                         >
                             <td class="px-3 py-2.5">
-                                <div class="font-medium text-ink">{{ item.title || '—' }}</div>
+                                <div class="font-medium text-ink">
+                                    {{ item.title || '—' }}
+                                    <span
+                                        v-if="item.is_test"
+                                        class="ml-1 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-800"
+                                    >{{ t('catalogTestBadge') }}</span>
+                                </div>
                                 <div class="text-[11px] text-ink-muted">{{ item.uid }}</div>
                             </td>
                             <td class="px-3 py-2.5 text-ink">{{ item.area || '—' }}</td>
@@ -493,7 +516,7 @@ const quota = computed(() => props.quotaReport?.quota || null);
                         <div class="text-xs uppercase tracking-wide text-ink-muted">{{ t('quotaSpentPeriod') }}</div>
                         <div class="mt-1 text-2xl font-semibold text-ink">{{ fmtNum(usage?.totalTokens) }}</div>
                         <div class="mt-1 text-xs text-ink-muted">
-                            {{ fmtNum(usage?.calls) }} {{ t('quotaCalls') }} · {{ formatCredits(usage?.credits, { model: quotaReport?.model, free: usage?.free }) }}
+                            {{ fmtNum(usage?.calls) }} {{ t('quotaCalls') }} · {{ fmtCredits(usage?.credits) }} {{ t('creditsUnit') }}
                         </div>
                         <div class="mt-1 text-[11px] text-ink-muted">
                             {{ usage?.free ? t('quotaFree') : t('quotaPaid') }} · {{ t('quotaFact') }} {{ fmtUsd(usage?.costUsd) }}
@@ -519,7 +542,15 @@ const quota = computed(() => props.quotaReport?.quota || null);
                     <div class="mt-2 text-ink-muted">
                         {{ t('chats') }}: {{ fmtNum(localUsage?.chats) }}
                         · msgs: {{ fmtNum(localUsage?.messages) }}
-                        · {{ formatCredits(localUsage?.credits) }}
+                        · {{ fmtCredits(localUsage?.credits) }} {{ t('creditsUnit') }}
+                    </div>
+                    <div class="mt-2">
+                        <CreditsCost
+                            :credits="localUsage?.credits"
+                            :model="aiModel"
+                            :chats="localUsage?.chats"
+                            :show-credits="false"
+                        />
                     </div>
                     <div class="mt-1 text-[11px] text-ink-muted">
                         {{ formatDateTime(localUsage?.from) }} → {{ formatDateTime(localUsage?.to) }}
@@ -557,7 +588,7 @@ const quota = computed(() => props.quotaReport?.quota || null);
                                     </div>
                                 </td>
                                 <td class="px-3 py-2.5 text-ink">{{ fmtNum(row.calls) }}</td>
-                                <td class="px-3 py-2.5 text-ink whitespace-nowrap">{{ formatCredits(row.credits, { model: row.modelId, free: row.free }) }}</td>
+                                <td class="px-3 py-2.5 text-ink whitespace-nowrap">{{ fmtCredits(row.credits) }}</td>
                                 <td class="px-3 py-2.5 text-ink">{{ fmtNum(row.promptTokens) }}</td>
                                 <td class="px-3 py-2.5 text-ink">{{ fmtNum(row.completionTokens) }}</td>
                                 <td class="px-3 py-2.5 text-ink">{{ fmtNum(row.totalTokens) }}</td>

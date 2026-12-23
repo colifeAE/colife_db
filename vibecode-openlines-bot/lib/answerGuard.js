@@ -1,5 +1,6 @@
 import { wantsBookingHandoff, wantsOperator } from './reply.js';
-import { isCatalogUnitConfirmed } from './scenarios.js';
+import { isCatalogUnitConfirmed, looksLikeShortTermNotice } from './scenarios.js';
+import { emptySearchAnswerMatchesProbe, emptySearchHandoffDue, extractApartmentIdsFromUrl, upcomingClientMoveInDate } from './searchApartment.js';
 import { apartmentTypeFromRooms } from './types.js';
 
 const BOT_SELF_BOOK_RE =
@@ -32,7 +33,7 @@ const POSTPONED_NOTICE_RE =
   /бронирован\p{L}*\s+становится\s+доступн|booking becomes available|можете ли заехать раньше|can you move in before|максимум за\s*3-4\s*месяц|2–3\s*недел/iu;
 
 const EMPTY_SEARCH_EXPLAIN_RE =
-  /не\s+нашёл|не\s+нашел|не\s+нашл|нет\s+(?:подход|свободн|вариант)|(?:don'?t|do not)\s+have\s+(?:any\s+)?(?:apartments?|options?|units?)|no (?:matching |suitable |available )?options?|couldn'?t find|could not find|nothing (?:available|matched|found)|no apartments?\b|по\s+этим\s+(?:параметр|фильтр)|for (?:your |these )?filters|at (?:your )?budget|на\s+ваш\s+бюджет|сейчас нет|currently (?:no|not)|unavailable for|minimum (?:price|in (?:our |the )?catalog)|каталог\w*\s+минимум|минимум\s+в\s+каталог/i;
+  /не\s+нашёл|не\s+нашел|не\s+нашл|нет\s+(?:подход|свободн|вариант)|(?:don'?t|do not)\s+have\s+(?:any\s+)?(?:apartments?|options?|units?)|no (?:matching |suitable |available |more )?options?|couldn'?t find|could not find|nothing (?:available|matched|found)|no apartments?\b|по\s+этим\s+(?:параметр|фильтр)|for (?:your |these )?filters|at (?:your )?budget|на\s+ваш\s+бюджет|сейчас нет|currently (?:no|not)|unavailable for|minimum (?:price|in (?:our |the )?catalog)|каталог\w*\s+минимум|минимум\s+в\s+каталог|already (?:sent|shared|offered)|уже (?:отправ|показ)/i;
 
 const ROOM_PUSH_RE =
   /\bshared\s+apartment\b|\bsharing\b|\bsingle\s*room\b|\bensuite(?:\s+room)?\b|look(?:ing)? for a room|room in a (?:shared|coliving)|комнат[ауы]\s+в\s+(?:шеринг|sharing)|совместн\w*\s+квартир|подселен/i;
@@ -51,7 +52,7 @@ const REASK_PATTERNS = [
   {
     field: 'move_in',
     has: (s) => Boolean(s.routingMoveInDate || s.savedMoveInDate || s.extras?.days_to_checkin != null),
-    re: /when (would you|do you|are you).*(check in|move in)|когда.*(заезд|заехать|переезд)|(?<!different |another |later |earlier |other |new |смен\w* |друг\w* )move-?in date|(?<!друг\w* |смен\w* )дата заезда|confirm.{0,24}(?:move-?in|check-?in|date)|подтверд\w*.{0,24}(?:заезд|дат)/i,
+    re: /when (would you|do you|are you).*(check in|move in)|когда.*(заезд|заехать|переезд)|(?<!different |another |later |earlier |other |new |смен\w* |друг\w* )move-?in date|(?<!друг\w* |смен\w* )дата заезда|confirm.{0,24}(?:move-?in|check-?in|date)|подтверд\w*.{0,24}(?:заезд|дат)|exact date|which day|what day|specify.{0,48}(?:date|day)|точн\w*\s+дат|какой день/i,
   },
   {
     field: 'type',
@@ -85,14 +86,16 @@ export const OOB_TYPE_LADDER = [3, 2, 1, 0];
  * @returns {number|null}
  */
 export function nextOobTypeDown(types) {
-  const cur = Array.isArray(types) && types.length ? Number(types[0]) : null;
-  if (!Number.isFinite(cur)) return 1;
-  if (cur === 10 || cur === 11) return null;
-  const idx = OOB_TYPE_LADDER.indexOf(cur);
-  if (idx === -1) {
-    if (cur > 3) return 3;
-    return 0;
+  const apt = (Array.isArray(types) ? types : [])
+    .map(Number)
+    .filter((n) => OOB_TYPE_LADDER.includes(n));
+  if (!apt.length) {
+    const cur = Array.isArray(types) && types.length ? Number(types[0]) : null;
+    if (cur === 10 || cur === 11) return null;
+    return 3;
   }
+  const cur = Math.max(...apt);
+  const idx = OOB_TYPE_LADDER.indexOf(cur);
   if (idx >= OOB_TYPE_LADDER.length - 1) return null;
   return OOB_TYPE_LADDER[idx + 1];
 }
@@ -102,10 +105,10 @@ export function nextOobTypeDown(types) {
  * @returns {boolean}
  */
 export function oobApartmentLadderExhausted(state) {
-  const types = state.types || [];
-  if (!types.length) return Boolean(state.extras?.oobStudioOffered);
-  const t = Number(types[0]);
-  return t === 0 || Boolean(state.extras?.oobStudioOffered);
+  const types = (state.types || []).map(Number);
+  const apt = types.filter((n) => OOB_TYPE_LADDER.includes(n));
+  if (!apt.length) return Boolean(state.extras?.oobStudioOffered);
+  return (apt.length === 1 && apt[0] === 0) || Boolean(state.extras?.oobStudioOffered);
 }
 
 /**
@@ -135,7 +138,38 @@ export function oobLeaveGate(state) {
         'Out of budget: call get_min_price, tell the client the catalog minimum and how much to raise the budget, then continue the ladder. Do not leave_chat yet.',
     };
   }
-  if (!oobApartmentLadderExhausted(state)) {
+  if (!state.extras?.oobBudgetFlexSearched) {
+    return {
+      ok: false,
+      blocked: true,
+      error: 'oob_budget_flex_required',
+      agentInstruction:
+        'Out of budget: search_apartments with a small budget plus (about +10%) and offer those options with links. Do not leave_chat or say there are no options yet.',
+    };
+  }
+  if (!state.extras?.oobAreaDropped) {
+    return {
+      ok: false,
+      blocked: true,
+      error: 'oob_area_required',
+      agentInstruction:
+        'Out of budget: search other districts without asking the client about area. Do not leave_chat yet.',
+    };
+  }
+  if (Number(state.period) > 0 && !state.extras?.oobStayConsidered) {
+    return {
+      ok: false,
+      blocked: true,
+      error: 'oob_stay_required',
+      agentInstruction:
+        'Out of budget: search an alternative stay length for the same type/budget/date, then offer options if found. Do not leave_chat yet.',
+    };
+  }
+  const roomIntent = (state.types || []).some((t) => Number(t) === 10 || Number(t) === 11)
+    || state.activeScenario === 'sharing'
+    || state.category === 'sharing'
+    || state.apartmentType === 'room';
+  if (!roomIntent && !oobApartmentLadderExhausted(state)) {
     const next = nextOobTypeDown(state.types);
     const label = next == null ? 'studio' : apartmentTypeFromRooms(next) || String(next);
     return {
@@ -241,6 +275,18 @@ export function hasFalsePeriodClaim(text) {
  */
 export function looksLikeGoodbye(text) {
   return GOODBYE_RE.test(String(text || ''));
+}
+
+/**
+ * After a non_target client reply the bot must leave even if the model skipped leave_chat.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {string[]|null|undefined} sentAnswers
+ * @returns {boolean}
+ */
+export function nonTargetTurnShouldLeave(state, sentAnswers) {
+  const nt = state?.activeScenario === 'non_target' || state?.category === 'non_target';
+  return Boolean(nt && Array.isArray(sentAnswers) && sentAnswers.some((a) => String(a || '').trim()));
 }
 
 export { looksLikeOfferReject, hasOfferRejectReason } from './reply.js';
@@ -367,6 +413,36 @@ export function countMissingCoreQualify(state) {
 }
 
 /**
+ * After the bot already asked, a reply that fills none of the missing qualify slots
+ * should get catalog options instead of the same question again.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {number} userTurns
+ * @param {{ budget?: boolean, period?: boolean, move_in?: boolean, type?: boolean }|null|undefined} slotsBefore
+ * @param {{ budget?: boolean, period?: boolean, move_in?: boolean, type?: boolean }|null|undefined} slotsAfter
+ * @returns {boolean}
+ */
+export function unansweredQualifyFlexDue(state, userTurns, slotsBefore, slotsAfter) {
+  if (Number(userTurns) < 2) return false;
+  const scenario = String(state?.activeScenario || state?.category || '');
+  if (['non_target', 'short_term', 'postponed', 'ejari', 'corporate_accommodation'].includes(scenario)) {
+    return false;
+  }
+  if (state?.unitNumber || isCatalogUnitConfirmed(state)) return false;
+  if (!upcomingClientMoveInDate(state?.routingMoveInDate || state?.savedMoveInDate)) return false;
+  if (countMissingCoreQualify(state) <= 0 && (state?.apartmentType || (state?.types || []).length)) {
+    return false;
+  }
+  const botAsked = Boolean(state?.extras?.qualifyAsked)
+    || (Array.isArray(state?.transcript) && state.transcript.some((line) => String(line).startsWith('Bot: ')));
+  if (!botAsked) return false;
+  const before = slotsBefore || {};
+  const after = slotsAfter || {};
+  const filled = ['move_in', 'period', 'budget', 'type'].some((key) => !before[key] && after[key]);
+  return !filled;
+}
+
+/**
  * Client mentions a photo/image the bot cannot see.
  *
  * @param {string} text
@@ -374,10 +450,14 @@ export function countMissingCoreQualify(state) {
  */
 export function looksLikeImageMention(text) {
   const t = String(text || '');
+  if (/\b(?:send|show|share)\s+(?:me\s+)?(?:a\s+|an\s+|the\s+)?(?:photo|picture|image|pic)/i.test(t)) {
+    return false;
+  }
   return (
-    /\b(photo|photos|picture|pictures|image|images|screenshot|pic|pics)\b/i.test(t)
-    || /(?:^|[^\p{L}\p{N}])(?:фото|картинк\p{L}*|изображен\p{L}*|скрин\p{L}*)(?=[^\p{L}\p{N}]|$)/iu.test(t)
+    /\b(?:i\s+)?(?:sent|send|attached|uploaded)\b.{0,24}\b(photo|photos|picture|pictures|image|images|screenshot|pic|pics)\b/i.test(t)
+    || /(?:^|[^\p{L}\p{N}])(?:отправил\p{L}*|прикрепил\p{L}*|скинул\p{L}*).{0,24}(?:фото|картинк\p{L}*|изображен\p{L}*|скрин\p{L}*)/iu.test(t)
     || /\[\s*image\s*\]|attached (?:a |an )?(?:photo|image|picture)/i.test(t)
+    || /^(?:photo|picture|image|screenshot|фото)[\s!.]*$/i.test(t)
   );
 }
 
@@ -414,6 +494,27 @@ export function isLanguageMismatch(state, text) {
   if (lang === 'yue') return cjk < 2 && (lat >= 8 || cyr >= 5);
   if (lang === 'en') return lat < 3 && (cyr >= 5 || cjk >= 4);
   return false;
+}
+
+/**
+ * @param {string} text
+ * @returns {string}
+ */
+function normalizeClientNotice(text) {
+  return String(text || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+/**
+ * @param {import('./state.js').DialogState} state
+ * @returns {string}
+ */
+function lastBotNotice(state) {
+  const lines = Array.isArray(state?.transcript) ? state.transcript : [];
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = String(lines[i] || '');
+    if (line.startsWith('Bot: ')) return line.slice(5);
+  }
+  return '';
 }
 
 /**
@@ -466,6 +567,23 @@ export function guardMakeAnswer(state, text, runtime = null) {
       blocked: true,
       error: 'language_mismatch',
       agentInstruction: `Rewrite the entire client reply in ${need} only (Dialog state language=${state.language}). Keep links and unit codes as-is.`,
+    };
+  }
+
+  if (
+    looksLikeShortTermNotice(t)
+    && (
+      state.extras?.shortTermNoticeSent
+      || state.extras?.shortTermAccepted
+      || Number(state.period) >= 1
+    )
+  ) {
+    return {
+      ok: false,
+      blocked: true,
+      error: 'short_term_notice_repeat',
+      agentInstruction:
+        'short_term notice already sent or the client already accepted 30+ days. Do NOT repeat skill:client_notices#short_term. Continue qualify/search or, if they refused 30 days, use non_target.',
     };
   }
 
@@ -545,7 +663,7 @@ export function guardMakeAnswer(state, text, runtime = null) {
       || /подходящ\p{L}*\s+вариант|вот\s+(?:подходящ\p{L}*\s+)?вариант|here(?:'s| is) (?:a |an |one )?option|found (?:a |an )?(?:studio|apartment|unit)|рекомендую\s+(?:студи|квартир|вариант)/iu.test(
         t,
       );
-    if (offersCatalog) {
+    if (offersCatalog && !state.extras?.qualifyFlexOffer) {
       return {
         ok: false,
         blocked: true,
@@ -561,7 +679,10 @@ export function guardMakeAnswer(state, text, runtime = null) {
     || state.category === 'sharing'
     || state.apartmentType === 'room';
   let oobGapMentioned = false;
-  if (oob && state.extras?.oobMinQuoted && !state.extras?.oobGapTold && !sharingFlex) {
+  const probeOverridesOobGap = Boolean(state.extras?.lastSearchNotFound)
+    && Boolean(state.extras?.emptySearchProbe)
+    && state.extras.emptySearchProbe.kind !== 'budget';
+  if (oob && state.extras?.oobMinQuoted && !state.extras?.oobGapTold && !sharingFlex && !probeOverridesOobGap) {
     const min = Number(state.extras?.lastMinPrice);
     const budget = Number(state.budget);
     if (Number.isFinite(min) && Number.isFinite(budget) && budget > 0 && min > budget) {
@@ -582,6 +703,7 @@ export function guardMakeAnswer(state, text, runtime = null) {
 
   if (
     state.apartmentType === 'apartment'
+    && !state.extras?.housingBoth
     && ROOM_PUSH_RE.test(t)
   ) {
     return {
@@ -594,6 +716,34 @@ export function guardMakeAnswer(state, text, runtime = null) {
   }
 
   const emptyExplained = EMPTY_SEARCH_EXPLAIN_RE.test(t) || oobGapMentioned;
+  if (
+    state.extras?.lastSearchNotFound
+    && normalizeClientNotice(t)
+    && normalizeClientNotice(t) === normalizeClientNotice(lastBotNotice(state))
+  ) {
+    return {
+      ok: false,
+      blocked: true,
+      error: 'empty_search_repeat',
+      agentInstruction: emptySearchHandoffDue(state)
+        ? 'Do not repeat the same empty-search reply. Say once that nothing fits and hand off to a specialist.'
+        : 'Do not repeat the previous empty-search reply. Search again or ask only the catalog-proven flex.',
+    };
+  }
+  if (
+    emptySearchHandoffDue(state)
+    && /[?？]/.test(t)
+    && /(budget|бюджет|type|тип|move-?in|заезд|stay|срок|area|район|raise|увелич|change|смен)/i.test(t)
+    && !/(specialist|operator|manager|специалист|оператор|менеджер|connect)/i.test(t)
+  ) {
+    return {
+      ok: false,
+      blocked: true,
+      error: 'empty_search_handoff_required',
+      agentInstruction:
+        'The catalog search already failed twice. Say once that nothing fits and hand off. Do not ask another flex.',
+    };
+  }
   if (
     state.extras?.lastSearchNotFound
     && (runtime?.searchedThisTurn || state.extras?.lastSearchNotFound)
@@ -609,12 +759,29 @@ export function guardMakeAnswer(state, text, runtime = null) {
     };
   }
 
+  if (
+    state.extras?.lastSearchNotFound
+    && (runtime?.searchedThisTurn || state.extras?.lastSearchNotFound)
+    && state.extras?.emptySearchProbe
+    && !emptySearchAnswerMatchesProbe(t, state.extras.emptySearchProbe)
+  ) {
+    const probe = state.extras.emptySearchProbe;
+    return {
+      ok: false,
+      blocked: true,
+      error: 'empty_search_probe_required',
+      agentInstruction: probe?.kind
+        ? 'Ask only the catalog-proven flex from the last search_apartments result. Do not propose a change that search did not already confirm.'
+        : 'No catalog change opens options. Say once that nothing fits and hand off. Do not ask another flex.',
+    };
+  }
+
   const reask = detectKnownFieldReask(state, t);
   if (reask) {
     const shortTermPeriodAsk = reask === 'period' && state.activeScenario === 'short_term';
     const flexAfterEmpty = Boolean(state.extras?.lastSearchNotFound)
       && ['budget', 'move_in', 'period', 'type'].includes(reask)
-      && /increase|raise|higher|увелич|поднят|выше|гибк|flex|different|another|later|earlier|other|смен|измен|друг(ой|ая|ое|ие)|позднее|раньше/i.test(
+      && /increase|raise|higher|adjust|увелич|поднят|выше|гибк|flex|different|another|later|earlier|other|change|смен|измен|друг(ой|ая|ое|ие)|позднее|раньше|move in by|заехать к|заезд до/i.test(
         t,
       );
     if (!shortTermPeriodAsk && !flexAfterEmpty) {
@@ -628,24 +795,62 @@ export function guardMakeAnswer(state, text, runtime = null) {
     }
   }
 
+  if (
+    nextMissingQualifyNoticeKey(state) === 'ask_move_in'
+    && !state.extras?.tenantIssue
+    && !state.extras?.housingBreakageHint
+    && state.category !== 'non_target'
+    && state.activeScenario !== 'non_target'
+    && state.activeScenario !== 'short_term'
+    && !state.extras?.qualifyFlexOffer
+    && !looksLikeShortTermNotice(t)
+    && !POSTPONED_NOTICE_RE.test(t)
+    && !GOODBYE_RE.test(t)
+  ) {
+    const moveInAskRe = REASK_PATTERNS.find((row) => row.field === 'move_in')?.re;
+    const asksMoveIn = Boolean(moveInAskRe?.test(t))
+      || /when exactly|когда именно|planned move-in|планируем\w*\s+заезд/i.test(t);
+    const handoffNotice = /передаю вас|connect(?:ing)? you (?:to|with)|специалист|менеджер|operator|specialist|manager/i.test(t);
+    if (!asksMoveIn && !handoffNotice) {
+      return {
+        ok: false,
+        blocked: true,
+        error: 'move_in_required',
+        agentInstruction:
+          'Move-in is still missing. Ask the exact move-in day before stay length, type, budget, or catalog. A vague month without a day is not a date.',
+      };
+    }
+  }
+
   const n = Number(runtime?.lastSearchCount);
-  const recentLinks = (state.shownLinks || []).slice(-5);
+  const lastSearchLinks = Array.isArray(runtime?.lastSearchLinks) ? runtime.lastSearchLinks : [];
   const searchJustRan = Boolean(runtime?.searchedThisTurn) || (Number.isFinite(n) && n > 0);
 
-  if (searchJustRan && recentLinks.length && Number(n) > 0) {
-    const hasLink = /https?:\/\//i.test(t) || recentLinks.some((link) => t.includes(link));
-    if (!hasLink) {
+  if (searchJustRan && Number(n) > 0 && lastSearchLinks.length) {
+    const answerIds = new Set();
+    const urls = String(t).match(/https?:\/\/[^\s)\]]+/g) || [];
+    for (const raw of urls) {
+      for (const id of extractApartmentIdsFromUrl(raw)) answerIds.add(id);
+    }
+    const missing = lastSearchLinks.filter((link) => {
+      const ids = extractApartmentIdsFromUrl(link);
+      if (ids.length) return ids.some((id) => !answerIds.has(id));
+      return !String(t).includes(link);
+    });
+    if (missing.length) {
       return {
         ok: false,
         blocked: true,
         error: 'links_required',
         agentInstruction:
-          `Include option link(s) in make_answer. N=${n}. Links: ${recentLinks.join(' ')}`,
+          `List every returned option in make_answer. N=${n}. Missing links: ${missing.join(' ')}`,
       };
     }
   }
 
-  const count = Number.isFinite(n) ? n : (recentLinks.length === 1 && searchJustRan ? 1 : null);
+  const count = Number.isFinite(n)
+    ? n
+    : (lastSearchLinks.length === 1 && searchJustRan ? 1 : null);
   if (count === 1 && (PLURAL_OPTIONS_RE.test(t) || PLURAL_OPTIONS_RU_RE.test(t))) {
     t = t
       .replace(PLURAL_OPTIONS_RE, 'an option')

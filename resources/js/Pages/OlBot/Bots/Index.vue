@@ -1,6 +1,6 @@
 <script setup>
-import { router, useForm } from '@inertiajs/vue3';
-import { reactive } from 'vue';
+import { router, useForm, usePage } from '@inertiajs/vue3';
+import { computed, reactive } from 'vue';
 import OlBotLayout from '../OlBotLayout.vue';
 import BotSwitcher from '../components/BotSwitcher.vue';
 import { useOlBotI18n } from '../composables/useOlBotI18n';
@@ -11,14 +11,16 @@ const props = defineProps({
 });
 
 const { t } = useOlBotI18n();
+const page = usePage();
+const canEdit = computed(() => page.props.auth?.user?.can?.editOlBotTemplates === true);
 
 const createForm = useForm({
     name: '',
     slug: '',
     bitrix_bot_id: '',
     openline_id: '',
-    portal_code: 'ae',
-    enabled: true,
+    portal_code: 'hk',
+    enabled: false,
     crm_enabled: false,
 });
 
@@ -109,7 +111,7 @@ function submitUpdate(bot) {
                     </span>
                 </div>
                 <form
-                    v-if="edits[bot.slug]"
+                    v-if="canEdit && edits[bot.slug]"
                     class="grid gap-3 md:grid-cols-2"
                     @submit.prevent="submitUpdate(bot)"
                 >
@@ -142,7 +144,7 @@ function submitUpdate(bot) {
             </div>
         </div>
 
-        <div class="ui-panel mt-6 space-y-3 p-4">
+        <div v-if="canEdit" class="ui-panel mt-6 space-y-3 p-4">
             <h2 class="text-base font-semibold text-ink">{{ t('createBot') }}</h2>
             <p class="text-sm text-ink-muted">{{ t('createBotHint') }}</p>
             <form class="grid gap-3 md:grid-cols-2" @submit.prevent="submitCreate">

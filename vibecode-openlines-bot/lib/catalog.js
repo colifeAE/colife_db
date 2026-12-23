@@ -1,5 +1,23 @@
-import { getPool, query } from './db.js';
+import olBotConfig from '../config/ol-bot.js';
+import { getPool, query, withTransaction } from './db.js';
 import { getBotSetting } from './settings.js';
+
+const TEST_LISTING_UIDS = new Set(
+  (olBotConfig.testListingUids || []).map((uid) => String(uid).trim()).filter(Boolean),
+);
+
+/**
+ * Test catalog listings are stored and shown in admin, but not offered to clients.
+ *
+ * @param {object|null|undefined} item
+ * @returns {boolean}
+ */
+export function isTestListing(item) {
+  if (!item) return false;
+  if (item.isTest) return true;
+  const uid = String(item.uid ?? item.apartmentId ?? '').trim();
+  return Boolean(uid) && TEST_LISTING_UIDS.has(uid);
+}
 
 const CATALOG_CONFIG = {
   colife_ae: {
@@ -333,7 +351,12 @@ async function fetchStorepart(source, referer) {
     const res = await fetchCatalogUrl(url, referer);
     const data = await res.json();
     const products = data.products || [];
-    if (!products.length) break;
+    if (!products.length) {
+      if (slice === 1 && Number(data.total || 0) > 0) {
+        throw new Error(`catalog storepart ${source.name} returned empty first slice`);
+      }
+      break;
+    }
     for (const product of products) {
       items.push(normalizeCatalogProduct(product, source));
     }
@@ -378,6 +401,7 @@ function rowToApartment(row) {
     price: Number.isFinite(price) ? price : null,
     priceVariants,
     text: String(row.text_body || ''),
+    isTest: Boolean(Number(row.is_test)) || TEST_LISTING_UIDS.has(String(row.uid || '').trim()),
   };
 }
 
@@ -389,7 +413,10 @@ function rowToApartment(row) {
  */
 export function setApartmentsCache(apartments, portalId = null) {
   const id = Number(portalId) || 0;
-  apartmentsByPortal.set(id, Array.isArray(apartments) ? apartments : []);
+  const list = Array.isArray(apartments)
+    ? apartments.map((item) => ({ ...item, isTest: isTestListing(item) }))
+    : [];
+  apartmentsByPortal.set(id, list);
 }
 
 /**
@@ -407,7 +434,7 @@ export async function warmApartmentsCache(portalId = null) {
     if (id != null && id > 0) {
       const rows = await query(
         `SELECT uid, source, title, sku, unit_number, link, area, type, capacity, available_from,
-                rent_type, category, price_unit, price, price_variants_json, text_body
+                rent_type, category, price_unit, price, price_variants_json, text_body, is_test
          FROM ol_bot_apartments
          WHERE portal_id = :portal_id`,
         { portal_id: id },
@@ -419,7 +446,7 @@ export async function warmApartmentsCache(portalId = null) {
 
     const rows = await query(
       `SELECT portal_id, uid, source, title, sku, unit_number, link, area, type, capacity, available_from,
-              rent_type, category, price_unit, price, price_variants_json, text_body
+              rent_type, category, price_unit, price, price_variants_json, text_body, is_test
        FROM ol_bot_apartments`,
     );
     /** @type {Map<number, object[]>} */
@@ -436,10 +463,6 @@ export async function warmApartmentsCache(portalId = null) {
     return id != null ? loadApartments(id) : [...apartmentsByPortal.values()].flat();
   } catch (err) {
     console.error('warmApartmentsCache failed', { portalId: id, error: err?.message || err });
-    if (id != null) {
-      setApartmentsCache([], id);
-      return [];
-    }
     throw err;
   }
 }
@@ -532,6 +555,9 @@ export async function refreshCatalogFromApi(botId) {
       }
     }
 
+    if (!all.length) {
+      throw new Error(`catalog refresh returned 0 listings for portal ${portalId}`);
+    }
     await syncApartmentsToDb(all, updatedAt, portalId, id);
     setApartmentsCache(all, portalId);
 
@@ -568,38 +594,43 @@ export async function syncApartmentsToDb(apartments, updatedAt, portalId, synced
   const botId = syncedByBotId != null ? Number(syncedByBotId) : null;
   if (!portal) throw new Error('syncApartmentsToDb requires portalId');
   if (!getPool()) throw new Error('DB pool unavailable for catalog sync');
-  await query('DELETE FROM ol_bot_apartments WHERE portal_id = :portal_id', { portal_id: portal });
-  for (const item of apartments) {
-    await query(
-      `INSERT INTO ol_bot_apartments
-        (portal_id, bot_id, uid, source, title, sku, unit_number, link, area, type, capacity, available_from,
-         rent_type, category, price_unit, price, price_variants_json, text_body, synced_at)
-       VALUES
-        (:portal_id, :bot_id, :uid, :source, :title, :sku, :unit_number, :link, :area, :type, :capacity, :available_from,
-         :rent_type, :category, :price_unit, :price, :price_variants_json, :text_body, :synced_at)`,
-      {
-        portal_id: portal,
-        bot_id: botId && botId > 0 ? botId : null,
-        uid: String(item.uid),
-        source: String(item.source || ''),
-        title: String(item.title || ''),
-        sku: String(item.sku || ''),
-        unit_number: String(item.unitNumber || ''),
-        link: String(item.link || ''),
-        area: String(item.area || ''),
-        type: String(item.type || ''),
-        capacity: String(item.capacity || ''),
-        available_from: String(item.availableFrom || ''),
-        rent_type: String(item.rentType || ''),
-        category: String(item.category || ''),
-        price_unit: String(item.priceUnit || ''),
-        price: item.price != null ? Number(item.price) : null,
-        price_variants_json: JSON.stringify(item.priceVariants || []),
-        text_body: String(item.text || '').slice(0, 5000),
-        synced_at: updatedAt.slice(0, 19).replace('T', ' '),
-      },
-    );
+  if (!Array.isArray(apartments) || !apartments.length) {
+    throw new Error('syncApartmentsToDb refused empty catalog');
   }
+  await withTransaction(async (conn) => {
+    await conn.execute('DELETE FROM ol_bot_apartments WHERE portal_id = ?', [portal]);
+    for (const item of apartments) {
+      await conn.execute(
+        `INSERT INTO ol_bot_apartments
+          (portal_id, bot_id, uid, source, title, sku, unit_number, link, area, type, capacity, available_from,
+           rent_type, category, price_unit, price, price_variants_json, text_body, is_test, synced_at)
+         VALUES
+          (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          portal,
+          botId && botId > 0 ? botId : null,
+          String(item.uid),
+          String(item.source || ''),
+          String(item.title || ''),
+          String(item.sku || ''),
+          String(item.unitNumber || ''),
+          String(item.link || ''),
+          String(item.area || ''),
+          String(item.type || ''),
+          String(item.capacity || ''),
+          String(item.availableFrom || ''),
+          String(item.rentType || ''),
+          String(item.category || ''),
+          String(item.priceUnit || ''),
+          item.price != null ? Number(item.price) : null,
+          JSON.stringify(item.priceVariants || []),
+          String(item.text || '').slice(0, 5000),
+          isTestListing(item) ? 1 : 0,
+          updatedAt.slice(0, 19).replace('T', ' '),
+        ],
+      );
+    }
+  });
 }
 
 /**
@@ -628,4 +659,14 @@ export function loadApartments(portalId) {
     return [];
   }
   return apartmentsByPortal.get(id) || [];
+}
+
+/**
+ * Catalog rows the bot may search, quote, and offer.
+ *
+ * @param {number|null|undefined} [portalId]
+ * @returns {object[]}
+ */
+export function loadOfferApartments(portalId) {
+  return loadApartments(portalId).filter((item) => !isTestListing(item));
 }

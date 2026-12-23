@@ -1,4 +1,4 @@
-import { loadApartments } from './catalog.js';
+import { isTestListing, loadApartments } from './catalog.js';
 import { getBotSettingJson } from './settings.js';
 
 /** @type {Map<string, object>} */
@@ -100,6 +100,7 @@ export function areaDirectory(botId = null, portalId = null) {
   /** @type {Set<string>} */
   const names = new Set((areasBook.names || []).map(String));
   for (const item of loadApartments(portalId)) {
+    if (isTestListing(item)) continue;
     const area = String(item.area || '').trim();
     if (area) names.add(area);
   }
@@ -128,7 +129,10 @@ export function matchAreasInText(text, botId = null, portalId = null) {
   /** @type {string[]} */
   const area = [];
   for (const { needle, out } of needles) {
-    if (!needle || !lower.includes(needle)) continue;
+    if (!needle) continue;
+    const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`(?:^|[^\\p{L}\\p{N}])${escaped}(?:$|[^\\p{L}\\p{N}])`, 'iu');
+    if (!re.test(lower)) continue;
     if (!area.some((row) => row.toLowerCase() === String(out).toLowerCase())) {
       area.push(out);
     }

@@ -4,13 +4,14 @@ import { computed, onMounted, ref } from 'vue';
 import OlBotLayout from './OlBotLayout.vue';
 import ResponseAnalysisDrawer from './components/ResponseAnalysisDrawer.vue';
 import BotSwitcher from './components/BotSwitcher.vue';
+import CreditsCost from './components/CreditsCost.vue';
 import { useOlBotI18n } from './composables/useOlBotI18n';
 import { buildAnalysisSteps, hasAnalysis } from './utils/analysis';
-import { formatCredits } from './utils/credits';
 
 const props = defineProps({
     chat: { type: Object, required: true },
     messages: { type: Array, default: () => [] },
+    aiModel: { type: String, default: null },
     currentBot: { type: Object, default: null },
     bots: { type: Array, default: () => [] },
 });
@@ -98,11 +99,18 @@ onMounted(() => {
 <template>
     <OlBotLayout
         :title="`Chat ${chat.chat_id}`"
-        :subtitle="`${formatDateTime(chat.started_at)} · msgs ${chat.messages_count} · esc ${chat.escalated ? 'yes' : 'no'} · ${formatCredits(chat.credits, { model: chatModel })} · ${chat.tags || chat.category || '—'}`"
+        :subtitle="`${formatDateTime(chat.started_at)} · msgs ${chat.messages_count} · esc ${chat.escalated ? 'yes' : 'no'} · ${chat.tags || chat.category || '—'}`"
         active-key="ol-bot-analytics"
     >
         <div class="mb-3">
-            <BotSwitcher :bots="bots" :current-bot="currentBot" :redirect="`/ol-bot/analytics/chats/${chat.chat_id}`" />
+            <BotSwitcher :bots="bots" :current-bot="currentBot" redirect="/ol-bot/analytics" />
+        </div>
+        <div class="ui-panel mb-3 p-4">
+            <div class="text-xs uppercase tracking-wide text-ink-muted">{{ t('colCostChat') }}</div>
+            <div class="mt-1">
+                <CreditsCost :credits="chat.credits" :model="chatModel || aiModel" />
+            </div>
+            <p class="ui-muted mt-2 text-xs">{{ t('creditsHint') }}</p>
         </div>
         <div class="flex flex-wrap items-center justify-between gap-3">
             <div class="flex flex-wrap items-center gap-2 text-sm">
