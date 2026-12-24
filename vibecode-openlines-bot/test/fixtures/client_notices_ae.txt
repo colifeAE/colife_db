@@ -32,6 +32,12 @@ I could not answer right now. Connecting you to a specialist.
 ### en
 Thank you for reaching out — have a great day!
 
+## postponed_goodbye
+### ru
+Спасибо за обращение, хорошего дня!
+### en
+Thank you for reaching out — have a great day!
+
 ## postponed
 ### ru
 Бронирование становится доступно только за 2–3 недели до даты заезда. Актуальные варианты можно посмотреть в каталоге: {catalogUrl}

@@ -7,7 +7,7 @@ import { rememberShownCatalogFromText, upcomingClientMoveInDate } from './search
  * Qualify filters snapshot for turn meta / restore.
  *
  * @param {import('./state.js').DialogState|null|undefined} state
- * @returns {{ budget: number|null, period: number|null, types: number[], area: string[], routingMoveInDate: string|null }}
+ * @returns {{ budget: number|null, period: number|null, types: number[], area: string[], routingMoveInDate: string|null, moveInWindowEnd: string|null }}
  */
 export function qualifyFiltersFromState(state) {
   return {
@@ -16,6 +16,7 @@ export function qualifyFiltersFromState(state) {
     types: Array.isArray(state?.types) ? state.types : [],
     area: Array.isArray(state?.area) ? state.area : [],
     routingMoveInDate: upcomingClientMoveInDate(state?.routingMoveInDate || state?.savedMoveInDate) || null,
+    moveInWindowEnd: upcomingClientMoveInDate(state?.extras?.moveInWindowEnd) || null,
     apartmentType: state?.apartmentType || null,
     residents: state?.residents || null,
     unitNumber: state?.unitNumber || null,
@@ -40,6 +41,10 @@ export function applyPersistedQualifyFilters(state, meta) {
   if (moveIn) {
     state.routingMoveInDate = moveIn;
     state.savedMoveInDate = moveIn;
+    const windowEnd = upcomingClientMoveInDate(filters.moveInWindowEnd);
+    state.extras = state.extras || {};
+    if (windowEnd) state.extras.moveInWindowEnd = windowEnd;
+    else delete state.extras.moveInWindowEnd;
   }
   if (Number(filters.budget) > 0) state.budget = Number(filters.budget);
   if (Number(filters.period) > 0) state.period = Number(filters.period);
@@ -61,6 +66,28 @@ export function applyPersistedQualifyFilters(state, meta) {
   if (Array.isArray(filters.shownLinks) && filters.shownLinks.length) {
     state.shownLinks = filters.shownLinks.map(String);
   }
+}
+
+/**
+ * Live chats of this bot that have not been handed off yet.
+ *
+ * @param {number|null|undefined} botDbId
+ * @returns {Promise<Array<{ chat_id: string, dialog_id: string|null }>>}
+ */
+export async function listOpenLiveChats(botDbId) {
+  if (!getPool()) return [];
+  const botId = Number(botDbId);
+  if (!Number.isFinite(botId) || botId <= 0) return [];
+  const rows = await query(
+    `SELECT chat_id, dialog_id
+     FROM ol_bot_chats
+     WHERE bot_id = :bot_id
+       AND is_sandbox = 0
+       AND escalated = 0
+       AND chat_id NOT LIKE 'sandbox-%'`,
+    { bot_id: botId },
+  );
+  return Array.isArray(rows) ? rows : [];
 }
 
 /**

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createDialogState } from '../lib/state.js';
 import { handoffSearchGate, executeTool, searchFiltersReady } from '../lib/tools.js';
-import { hydrateStateFromText } from '../lib/scenarios.js';
+import { hydrateClientTurn } from './helpers.js';
 import { setApartmentsCache } from '../lib/catalog.js';
 import { warmTestHandbooks } from './helpers.js';
 
@@ -44,52 +44,37 @@ test('gate allows terminal scenarios without search', () => {
   assert.equal(handoffSearchGate(modelOnly)?.error, 'terminal_not_code_routed');
 });
 
-test('gate blocks after first not_found until flex + retry', async () => {
+test('late move-in auto-shows earlier catalog options without rewriting the saved date', async () => {
   setApartmentsCache(sample, 1);
   const state = createDialogState();
   state.extras.portalId = 1;
-  state.routingMoveInDate = '28-12-2026';
+  state.routingMoveInDate = '28-02-2027';
+  state.savedMoveInDate = '28-02-2027';
   state.apartmentType = 'studio';
   state.types = [0];
+  state.budget = 7000;
+  state.period = 1;
   const runtime = { pendingAnswers: [], pendingHandoff: null };
 
-  const miss = await executeTool(
-    state,
-    'search_apartments',
-    { area: ['JVC'], types: [0], price: 1000, period: 1 },
-    runtime,
-  );
-  assert.equal(miss.error, 'not_found');
-  assert.equal(state.searchAttempts, 1);
-  assert.equal(state.extras.lastSearchNotFound, true);
-
-  assert.equal(handoffSearchGate(state)?.error, 'flex_required');
-
-  const leaveBlocked = await executeTool(state, 'leave_chat', { reason: 'early' }, runtime);
-  assert.equal(leaveBlocked.blocked, true);
-
-  const notifyBlocked = await executeTool(
-    state,
-    'make_answer',
-    { text: 'Connecting you to a specialist now.' },
-    runtime,
-  );
-  assert.equal(notifyBlocked.blocked, true);
-  assert.deepEqual(runtime.pendingAnswers, []);
-
-  hydrateStateFromText(state, 'ok I can do 7000');
-  assert.equal(state.extras.flexApplied, true);
-  assert.equal(handoffSearchGate(state)?.error, 'search_retry_required');
-
-  const retry = await executeTool(
+  const hit = await executeTool(
     state,
     'search_apartments',
     { area: ['JVC'], types: [0], price: 7000, period: 1 },
     runtime,
   );
-  assert.ok(retry.apartments?.length || retry.error === 'not_found');
-  assert.equal(state.searchAttempts, 2);
-  assert.equal(handoffSearchGate(state), null);
+  assert.ok(hit.apartments?.length);
+  assert.equal(hit.emptySearchOffer?.kind, 'move_in');
+  assert.equal(state.routingMoveInDate, '28-02-2027');
+  assert.equal(state.savedMoveInDate, '28-02-2027');
+  assert.equal(state.searchAttempts, 1);
+  assert.equal(state.extras.lastSearchNotFound, false);
+  assert.match(hit.agentInstruction || '', /different move-in date|closest options/i);
+  assert.doesNotMatch(hit.agentInstruction || '', /Ask ONLY whether they can move in/i);
+
+  hydrateClientTurn(state, 'yes');
+  assert.equal(state.extras.flexApplied, true);
+  assert.equal(state.routingMoveInDate, hit.emptySearchOffer.moveIn);
+  assert.equal(state.extras.emptySearchOffered, null);
 });
 
 test('gate allows leave when offers were already shown', () => {
@@ -280,7 +265,7 @@ test('apartment intent searches studio–3BR pool; specific 3br stays [3]', asyn
   assert.equal(offer.error, 'apartment_only_no_room');
 });
 
-test('search_apartments keeps Matches only from min on apartment not_found', async () => {
+test('search_apartments offers closest over-budget apartment instead of a raise-budget ask', async () => {
   setApartmentsCache([{ ...sample[0], availableFrom: 'December' }], 1);
   const state = createDialogState();
   state.extras.portalId = 1;
@@ -289,20 +274,50 @@ test('search_apartments keeps Matches only from min on apartment not_found', asy
   state.types = [0];
   state.apartmentType = 'apartment';
   state.routingMoveInDate = '28-12-2026';
+  state.savedMoveInDate = '28-12-2026';
   const runtime = { pendingAnswers: [], pendingHandoff: null };
-  const miss = await executeTool(
+  const hit = await executeTool(
     state,
     'search_apartments',
     { area: ['JVC'], types: [0], price: 1000, period: 1 },
     runtime,
   );
-  assert.equal(miss.error, 'not_found');
-  assert.equal(state.extras.emptySearchProbe?.kind, 'budget');
-  assert.match(
-    miss.agentInstruction || '',
-    /raise the budget to 6599|budget is 6599/i,
+  assert.ok(hit.apartments?.length);
+  assert.equal(hit.apartments[0].apartment.apartmentId, 1);
+  assert.match(hit.apartments[0].apartment.comment || '', /higher|budget/i);
+  assert.match(hit.agentInstruction || '', /slightly above your budget/i);
+  assert.doesNotMatch(hit.agentInstruction || '', /raise the budget/i);
+});
+
+test('search_apartments does not repeat a hit in the same client turn', async () => {
+  setApartmentsCache(sample, 1);
+  const state = createDialogState();
+  state.extras.portalId = 1;
+  state.budget = 7000;
+  state.period = 1;
+  state.types = [0];
+  state.apartmentType = 'studio';
+  state.routingMoveInDate = '28-12-2026';
+  state.savedMoveInDate = '28-12-2026';
+  const runtime = { pendingAnswers: [], pendingHandoff: null, searchedThisTurn: false };
+  const first = await executeTool(
+    state,
+    'search_apartments',
+    { area: ['JVC'], types: [0], price: 7000, period: 1 },
+    runtime,
   );
-  assert.match(miss.agentInstruction || '', /whole apartment|do NOT suggest room/i);
+  assert.ok(first.apartments?.length);
+  assert.equal(state.searchAttempts, 1);
+  runtime.searchedThisTurn = true;
+  const second = await executeTool(
+    state,
+    'search_apartments',
+    { area: ['JVC'], types: [0], price: 7000, period: 1 },
+    runtime,
+  );
+  assert.equal(state.searchAttempts, 1);
+  assert.equal(second.apartments?.[0]?.apartment?.apartmentId, first.apartments[0].apartment.apartmentId);
+  assert.match(second.agentInstruction || '', /already returned options this turn/i);
 });
 
 test('search_apartments keeps shown units excluded even if model clears exclude_ids', async () => {
@@ -382,13 +397,23 @@ test('two empty searches hand off even without client flex', async () => {
   const state = createDialogState();
   state.extras.portalId = 1;
   state.routingMoveInDate = '28-12-2026';
-  state.apartmentType = 'studio';
-  state.types = [0];
+  state.savedMoveInDate = '28-12-2026';
+  state.apartmentType = 'room';
+  state.types = [10];
+  state.budget = 7000;
+  state.period = 1;
   const runtime = { pendingAnswers: [], pendingHandoff: null };
-  await executeTool(state, 'search_apartments', { area: ['JVC'], types: [0], price: 1000, period: 1 }, runtime);
+  await executeTool(state, 'search_apartments', { area: ['JVC'], types: [10], price: 7000, period: 1 }, runtime);
+  assert.equal(state.extras.lastSearchNotFound, true);
   assert.equal(state.extras.emptySearchMisses, 1);
-  assert.equal(handoffSearchGate(state)?.error, 'flex_required');
-  await executeTool(state, 'search_apartments', { area: ['JVC'], types: [0], price: 1000, period: 1 }, runtime);
+  assert.equal(state.extras.emptySearchProbe?.kind, null);
+  assert.equal(handoffSearchGate(state), null);
+  runtime.lastSearchResult = null;
+  runtime.searchCallsThisTurn = 0;
+  runtime.emptySearchLadderSteps = null;
+  runtime.emptySearchLadderIndex = 0;
+  runtime.emptySearchLadderDone = false;
+  await executeTool(state, 'search_apartments', { area: ['JVC'], types: [10], price: 7000, period: 1 }, runtime);
   assert.equal(state.searchAttempts, 2);
   assert.equal(state.extras.emptySearchMisses, 2);
   assert.equal(state.extras.emptySearchProbe?.kind, null);
@@ -441,21 +466,20 @@ test('sharing empty search uses the same flex leave gate as apartments', async (
       priceVariants: [{ period: '7-12 months', price: '8400' }],
     },
   ], 1);
-  const miss = await executeTool(
+  const hit = await executeTool(
     state,
     'search_apartments',
     { types: [10, 11], price: 10000, period: 12, move_in_date: '28-02-2027' },
     runtime,
   );
-  assert.equal(miss.error, 'not_found');
-  assert.equal(state.extras.emptySearchProbe?.kind, 'move_in');
-  assert.equal(handoffSearchGate(state)?.error, 'flex_required');
-  const leaveBlocked = await executeTool(state, 'leave_chat', { reason: 'empty_reply' }, runtime);
-  assert.equal(leaveBlocked.blocked, true);
-  assert.equal(leaveBlocked.error, 'flex_required');
+  assert.ok(hit.apartments?.length);
+  assert.equal(hit.emptySearchOffer?.kind, 'move_in');
+  assert.equal(state.routingMoveInDate, '28-02-2027');
+  assert.equal(state.extras.lastSearchNotFound, false);
+  assert.equal(handoffSearchGate(state), null);
 });
 
-test('late move-in after 14-day window asks earlier and skips +1 month', async () => {
+test('late move-in after 14-day window shows earlier options and skips +1 month', async () => {
   const catalog = [
     {
       apartmentId: 152,
@@ -485,22 +509,22 @@ test('late move-in after 14-day window asks earlier and skips +1 month', async (
   const lateDd = `${String(late.getDate()).padStart(2, '0')}-${String(late.getMonth() + 1).padStart(2, '0')}-${late.getFullYear()}`;
   state.routingMoveInDate = lateDd;
   const runtime = { pendingAnswers: [], pendingHandoff: null };
-  const miss = await executeTool(
+  const hit = await executeTool(
     state,
     'search_apartments',
     { types: [10, 11], price: 10000, period: 12, move_in_date: lateDd },
     runtime,
   );
-  assert.equal(miss.error, 'not_found');
-  assert.equal(state.extras.lastSearchDateMiss, 'after_max_window');
-  assert.equal(state.extras.emptySearchProbe?.kind, 'move_in');
-  assert.match(miss.agentInstruction || '', /move in by/i);
-  assert.match(miss.agentInstruction || '', /Do not ask area/i);
-  assert.doesNotMatch(miss.agentInstruction || '', /Auto-searched move-in \+1 month/i);
-  assert.equal(handoffSearchGate(state)?.error, 'flex_required');
+  assert.ok(hit.apartments?.length);
+  assert.equal(hit.emptySearchOffer?.kind, 'move_in');
+  assert.equal(state.routingMoveInDate, lateDd);
+  assert.equal(state.extras.lastSearchNotFound, false);
+  assert.match(hit.agentInstruction || '', /different move-in date|closest options/i);
+  assert.doesNotMatch(hit.agentInstruction || '', /Ask ONLY whether they can move in/i);
+  assert.doesNotMatch(hit.agentInstruction || '', /Auto-searched move-in \+1 month/i);
 });
 
-test('agreeing to the proven empty-search flex returns catalog options', async () => {
+test('agreeing to the shown earlier move-in writes the offered date', async () => {
   const catalog = [
     {
       apartmentId: 152,
@@ -530,24 +554,19 @@ test('agreeing to the proven empty-search flex returns catalog options', async (
   const lateDd = `${String(late.getDate()).padStart(2, '0')}-${String(late.getMonth() + 1).padStart(2, '0')}-${late.getFullYear()}`;
   state.routingMoveInDate = lateDd;
   const runtime = { pendingAnswers: [], pendingHandoff: null };
-  const miss = await executeTool(
+  const hit = await executeTool(
     state,
     'search_apartments',
     { types: [10, 11], price: 10000, period: 12, move_in_date: lateDd },
     runtime,
   );
-  assert.equal(miss.error, 'not_found');
-  assert.equal(state.extras.emptySearchProbe?.kind, 'move_in');
-  hydrateStateFromText(state, 'yes');
+  assert.ok(hit.apartments?.length);
+  assert.equal(hit.emptySearchOffer?.kind, 'move_in');
+  assert.equal(state.routingMoveInDate, lateDd);
+  hydrateClientTurn(state, 'yes');
   assert.equal(state.extras.flexApplied, true);
-  assert.equal(state.routingMoveInDate, state.extras.emptySearchProbe.moveIn);
-  const retry = await executeTool(
-    state,
-    'search_apartments',
-    { types: [10, 11], price: 10000, period: 12, move_in_date: state.routingMoveInDate },
-    runtime,
-  );
-  assert.ok((retry.apartments || []).length >= 1);
+  assert.equal(state.routingMoveInDate, hit.emptySearchOffer.moveIn);
+  assert.equal(state.extras.emptySearchOffered, null);
 });
 
 test('search stays capped at 3 and does not exclude unsent hits', async () => {
@@ -737,6 +756,8 @@ test('named Central miss offers remaining rooms from other districts', async () 
   state.types = [10, 11];
   state.routingMoveInDate = moveDd;
   state.savedMoveInDate = moveDd;
+  state.area = ['Central'];
+  state.extras.lastQualifyAreaNamed = true;
   state.shownLinks = ['https://colife.hk/tproduct/2'];
   state.transcript = ['User: Any options near central ?'];
   const runtime = { pendingAnswers: [], pendingHandoff: null };
@@ -832,4 +853,285 @@ test('model February search does not overwrite the client January move-in', asyn
   );
   assert.equal(state.savedMoveInDate, '01-01-2027');
   assert.equal(state.routingMoveInDate, '01-01-2027');
+});
+
+test('empty stay search auto-shows closest longer-stay options', async () => {
+  const move = new Date();
+  move.setDate(move.getDate() + 5);
+  const moveDd = `${String(move.getDate()).padStart(2, '0')}-${String(move.getMonth() + 1).padStart(2, '0')}-${move.getFullYear()}`;
+  setApartmentsCache([
+    {
+      apartmentId: 31,
+      uid: 31,
+      title: 'Single Room Sai Ying Pun',
+      type: 'Single room',
+      area: 'Sai Ying Pun',
+      link: 'https://colife.hk/tproduct/31',
+      availableFrom: 'now',
+      rentType: 'R2R',
+      category: 'A',
+      price: 9120,
+      priceVariants: [{ period: '7-12 months', price: '9120' }],
+    },
+    {
+      apartmentId: 32,
+      uid: 32,
+      title: 'Single Room Mong Kok',
+      type: 'Single room',
+      area: 'Mong Kok',
+      link: 'https://colife.hk/tproduct/32',
+      availableFrom: 'now',
+      rentType: 'R2R',
+      category: 'A',
+      price: 9200,
+      priceVariants: [{ period: '7-12 months', price: '9200' }],
+    },
+  ], 1);
+  const state = createDialogState();
+  state.extras.portalId = 1;
+  state.activeScenario = 'sharing';
+  state.category = 'sharing';
+  state.apartmentType = 'room';
+  state.budget = 10000;
+  state.period = 5;
+  state.types = [10];
+  state.routingMoveInDate = moveDd;
+  state.savedMoveInDate = moveDd;
+  const runtime = { pendingAnswers: [], pendingHandoff: null };
+  const hit = await executeTool(
+    state,
+    'search_apartments',
+    { types: [10], price: 10000, period: 5, move_in_date: moveDd },
+    runtime,
+  );
+  assert.ok(hit.apartments?.length);
+  assert.equal(hit.emptySearchOffer?.kind, 'period');
+  assert.equal(hit.emptySearchOffer?.period, 12);
+  assert.equal(state.period, 5);
+  assert.equal(state.extras.emptySearchOffered?.period, 12);
+  assert.match(hit.apartments[0].apartment.comment || '', /12 months/i);
+  assert.match(hit.agentInstruction || '', /different stay length/i);
+
+  state.shownLinks = [hit.apartments[0].apartment.link];
+  const more = await executeTool(
+    state,
+    'search_apartments',
+    { types: [10], price: 10000, period: 5, move_in_date: moveDd },
+    { pendingAnswers: [], pendingHandoff: null },
+  );
+  assert.ok(more.apartments?.length);
+  assert.equal(state.period, 5);
+  assert.match(more.agentInstruction || '', /different stay length/i);
+
+  hydrateClientTurn(state, 'no');
+  assert.equal(state.period, 5);
+  assert.equal(state.extras.emptySearchOffered, null);
+  assert.ok((state.extras.emptySearchRefused || []).includes('period'));
+  assert.equal(state.extras.awaitingOfferFeedback, false);
+});
+
+test('refused stay offer shows the next proven alternative', async () => {
+  const move = new Date();
+  move.setDate(move.getDate() + 5);
+  const moveDd = `${String(move.getDate()).padStart(2, '0')}-${String(move.getMonth() + 1).padStart(2, '0')}-${move.getFullYear()}`;
+  setApartmentsCache([
+    {
+      apartmentId: 31,
+      uid: 31,
+      title: 'Single Room Sai Ying Pun',
+      type: 'Single room',
+      area: 'Sai Ying Pun',
+      link: 'https://colife.hk/tproduct/31',
+      availableFrom: 'now',
+      rentType: 'R2R',
+      category: 'A',
+      price: 9120,
+      priceVariants: [{ period: '7-12 months', price: '9120' }],
+    },
+    {
+      apartmentId: 19,
+      uid: 19,
+      title: 'Ensuite Wan Chai',
+      type: 'Ensuite room',
+      area: 'Wan Chai',
+      link: 'https://colife.hk/tproduct/19',
+      availableFrom: 'now',
+      rentType: 'R2R',
+      category: 'A',
+      price: 9800,
+      priceVariants: [{ period: '4-6 months', price: '9800' }],
+    },
+  ], 1);
+  const state = createDialogState();
+  state.extras.portalId = 1;
+  state.activeScenario = 'sharing';
+  state.category = 'sharing';
+  state.apartmentType = 'room';
+  state.budget = 10000;
+  state.period = 5;
+  state.types = [10];
+  state.routingMoveInDate = moveDd;
+  state.savedMoveInDate = moveDd;
+  const hit = await executeTool(
+    state,
+    'search_apartments',
+    { types: [10], price: 10000, period: 5, move_in_date: moveDd },
+    { pendingAnswers: [], pendingHandoff: null },
+  );
+  assert.equal(hit.emptySearchOffer?.kind, 'period');
+  state.shownLinks = hit.apartments.map((row) => row.apartment.link);
+  hydrateClientTurn(state, 'no');
+  assert.equal(state.period, 5);
+  assert.deepEqual(state.types, [10]);
+  assert.equal(state.extras.awaitingOfferFeedback, false);
+  assert.ok((state.extras.emptySearchRefused || []).includes('period'));
+  const next = await executeTool(
+    state,
+    'search_apartments',
+    { types: [10], price: 10000, period: 5, move_in_date: moveDd },
+    { pendingAnswers: [], pendingHandoff: null },
+  );
+  assert.ok(next.apartments?.length);
+  assert.equal(next.emptySearchOffer?.kind, 'type');
+  assert.deepEqual(next.emptySearchOffer?.types, [11]);
+  assert.equal(state.period, 5);
+  assert.deepEqual(state.types, [10]);
+});
+
+test('empty Single search auto-shows closest Ensuite options', async () => {
+  const move = new Date();
+  move.setDate(move.getDate() + 5);
+  const moveDd = `${String(move.getDate()).padStart(2, '0')}-${String(move.getMonth() + 1).padStart(2, '0')}-${move.getFullYear()}`;
+  setApartmentsCache([
+    {
+      apartmentId: 19,
+      uid: 19,
+      title: 'Ensuite Wan Chai',
+      type: 'Ensuite room',
+      area: 'Wan Chai',
+      link: 'https://colife.hk/tproduct/19',
+      availableFrom: 'now',
+      rentType: 'R2R',
+      category: 'A',
+      price: 11000,
+      priceVariants: [{ period: '1 month', price: '11000' }],
+    },
+  ], 1);
+  const state = createDialogState();
+  state.extras.portalId = 1;
+  state.activeScenario = 'sharing';
+  state.category = 'sharing';
+  state.apartmentType = 'single_room';
+  state.types = [10];
+  state.budget = 12000;
+  state.period = 1;
+  state.routingMoveInDate = moveDd;
+  state.savedMoveInDate = moveDd;
+  const runtime = { pendingAnswers: [], pendingHandoff: null };
+  const hit = await executeTool(
+    state,
+    'search_apartments',
+    { types: [10], price: 12000, period: 1, move_in_date: moveDd },
+    runtime,
+  );
+  assert.ok(hit.apartments?.length);
+  assert.equal(hit.emptySearchOffer?.kind, 'type');
+  assert.deepEqual(hit.emptySearchOffer?.types, [11]);
+  assert.deepEqual(state.types, [10]);
+  assert.equal(state.apartmentType, 'single_room');
+  assert.match(hit.agentInstruction || '', /another type/i);
+});
+
+test('1BR miss type-downs to studio and stores a type offer', async () => {
+  const move = new Date();
+  move.setDate(move.getDate() + 5);
+  const moveDd = `${String(move.getDate()).padStart(2, '0')}-${String(move.getMonth() + 1).padStart(2, '0')}-${move.getFullYear()}`;
+  setApartmentsCache(sample, 1);
+  const state = createDialogState();
+  state.extras.portalId = 1;
+  state.apartmentType = '1_bedroom';
+  state.types = [1];
+  state.budget = 7000;
+  state.period = 1;
+  state.routingMoveInDate = moveDd;
+  state.savedMoveInDate = moveDd;
+  const hit = await executeTool(
+    state,
+    'search_apartments',
+    { types: [1], price: 7000, period: 1, move_in_date: moveDd },
+    { pendingAnswers: [], pendingHandoff: null },
+  );
+  assert.ok(hit.apartments?.length);
+  assert.equal(hit.emptySearchOffer?.kind, 'type');
+  assert.deepEqual(hit.emptySearchOffer?.types, [0]);
+  assert.deepEqual(state.types, [1]);
+  assert.equal(state.apartmentType, '1_bedroom');
+  assert.equal(state.extras.emptySearchOffered?.kind, 'type');
+  assert.equal(state.extras.oobStudioOffered, true);
+  assert.match(hit.agentInstruction || '', /another type/i);
+});
+
+test('empty search continues in the same turn with changed catalog filters', async () => {
+  const move = new Date();
+  move.setDate(move.getDate() + 5);
+  const moveDd = `${String(move.getDate()).padStart(2, '0')}-${String(move.getMonth() + 1).padStart(2, '0')}-${move.getFullYear()}`;
+  setApartmentsCache([
+    {
+      apartmentId: 41,
+      uid: 41,
+      title: 'Studio Kennedy Town',
+      type: 'Studio',
+      area: 'Kennedy Town',
+      link: 'https://colife.hk/tproduct/41',
+      availableFrom: 'now',
+      rentType: 'R2R',
+      category: 'A',
+      price: 18000,
+      priceVariants: [{ period: '12 months', price: '18000' }],
+    },
+  ], 1);
+  const state = createDialogState();
+  state.extras.portalId = 1;
+  state.apartmentType = '3_bedroom';
+  state.types = [3];
+  state.area = ['Central'];
+  state.budget = 25000;
+  state.period = 1;
+  state.routingMoveInDate = moveDd;
+  state.savedMoveInDate = moveDd;
+  const runtime = { pendingAnswers: [], pendingHandoff: null, searchCallsThisTurn: 0 };
+  const first = await executeTool(
+    state,
+    'search_apartments',
+    { types: [3], price: 25000, period: 1, move_in_date: moveDd },
+    runtime,
+  );
+  assert.equal(first.error, 'not_found');
+  assert.match(first.agentInstruction || '', /search_apartments again/i);
+  assert.deepEqual(state.types, [3]);
+  assert.equal(state.period, 1);
+  let hit = first;
+  while (!(hit.apartments || []).length && Number(runtime.searchCallsThisTurn) < 8) {
+    hit = await executeTool(
+      state,
+      'search_apartments',
+      { types: [3], price: 25000, period: 1, move_in_date: moveDd },
+      runtime,
+    );
+  }
+  assert.ok(hit.apartments?.length);
+  assert.equal(hit.apartments[0].apartment.apartmentId, 41);
+  assert.equal(hit.emptySearchOffer?.kind, 'type');
+  assert.deepEqual(hit.emptySearchOffer?.types, [0]);
+  assert.equal(hit.emptySearchOffer?.period, 12);
+  assert.deepEqual(state.types, [3]);
+  assert.equal(state.period, 1);
+  const again = await executeTool(
+    state,
+    'search_apartments',
+    { types: [3], price: 25000, period: 1, move_in_date: moveDd },
+    runtime,
+  );
+  assert.equal(again.apartments?.[0]?.apartment?.apartmentId, 41);
+  assert.match(again.agentInstruction || '', /already returned options this turn/i);
 });

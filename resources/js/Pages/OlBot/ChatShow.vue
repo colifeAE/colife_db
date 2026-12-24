@@ -6,7 +6,7 @@ import ResponseAnalysisDrawer from './components/ResponseAnalysisDrawer.vue';
 import BotSwitcher from './components/BotSwitcher.vue';
 import CreditsCost from './components/CreditsCost.vue';
 import { useOlBotI18n } from './composables/useOlBotI18n';
-import { buildAnalysisSteps, hasAnalysis } from './utils/analysis';
+import { buildAnalysisView, hasAnalysis, previousClientText } from './utils/analysis';
 
 const props = defineProps({
     chat: { type: Object, required: true },
@@ -21,6 +21,7 @@ const page = usePage();
 
 const analysisOpen = ref(false);
 const analysisSteps = ref([]);
+const analysisSummary = ref(null);
 const analysisTotalSec = ref(null);
 const analysisTitle = ref('Analysis');
 
@@ -67,7 +68,13 @@ const roleClass = (role) => {
  * @param {object} msg
  */
 const openAnalysis = (msg) => {
-    analysisSteps.value = buildAnalysisSteps(msg.meta, msg.body, msg.response_sec);
+    const view = buildAnalysisView(msg.meta, msg.body, msg.response_sec, {
+        clientText: previousClientText(rows.value, msg),
+        credits: msg.credits,
+        model: msg.meta?.model,
+    });
+    analysisSteps.value = view.steps;
+    analysisSummary.value = view.summary;
     analysisTotalSec.value = msg.response_sec == null ? null : Number(msg.response_sec);
     analysisTitle.value = 'Analysis';
     analysisOpen.value = true;
@@ -83,6 +90,7 @@ const openChatAnalysis = () => {
         return;
     }
     analysisSteps.value = [];
+    analysisSummary.value = null;
     analysisTotalSec.value = props.chat?.duration_sec == null ? null : Number(props.chat.duration_sec);
     analysisTitle.value = 'Analysis';
     analysisOpen.value = true;
@@ -110,7 +118,6 @@ onMounted(() => {
             <div class="mt-1">
                 <CreditsCost :credits="chat.credits" :model="chatModel || aiModel" />
             </div>
-            <p class="ui-muted mt-2 text-xs">{{ t('creditsHint') }}</p>
         </div>
         <div class="flex flex-wrap items-center justify-between gap-3">
             <div class="flex flex-wrap items-center gap-2 text-sm">
@@ -170,7 +177,10 @@ onMounted(() => {
             :open="analysisOpen"
             :title="analysisTitle"
             :steps="analysisSteps"
+            :summary="analysisSummary"
             :total-sec="analysisTotalSec"
+            :deal-url="chat.deal_url"
+            :deal-id="chat.deal_id"
             @close="analysisOpen = false"
         />
     </OlBotLayout>

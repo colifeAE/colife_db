@@ -13,6 +13,8 @@ test('parse and render HK client_notices sections', () => {
   assert.equal(renderClientNotice(map, 'greeting', 'ru').includes('Colife Hong Kong'), true);
   assert.equal((renderClientNotice(map, 'greeting', 'ru').match(/\?/g) || []).length, 1);
   assert.equal(renderClientNotice(map, 'handoff', 'en'), 'Connecting a Colife specialist.');
+  assert.equal(renderClientNotice(map, 'tenant', 'en').includes('sales chat'), true);
+  assert.equal(renderClientNotice(map, 'recruiting', 'en').includes('info@colife.hk'), true);
   assert.equal(renderClientNotice(map, 'short_term', 'ru').includes('30 дней'), true);
   assert.equal(renderClientNotice(map, 'ask_residents', 'ru').includes('человек'), true);
   assert.equal(renderClientNotice(map, 'btn_operator', 'en'), 'Call an operator');
@@ -21,6 +23,10 @@ test('parse and render HK client_notices sections', () => {
       catalogUrl: 'https://colife.hk/catalog',
       postponedFromDate: '2027-04-01',
     }).includes('https://colife.hk/catalog'),
+    true,
+  );
+  assert.equal(
+    renderClientNotice(map, 'postponed_goodbye', 'en').includes('https://www.instagram.com/colife.hk'),
     true,
   );
   assert.equal(renderClientNotice(map, 'ask_offer_feedback', 'ru').includes('район'), true);

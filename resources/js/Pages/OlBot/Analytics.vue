@@ -200,7 +200,6 @@ const quota = computed(() => props.quotaReport?.quota || null);
         :active-key="activeKey"
     >
         <div v-if="tab === 'chats'" class="space-y-3">
-            <p class="ui-muted text-sm">{{ t('creditsHint') }}</p>
             <div class="flex flex-wrap items-center gap-2">
                 <BotSwitcher :bots="bots" :current-bot="currentBot" :redirect="switcherRedirect" />
                 <form class="flex min-w-0 flex-1 flex-wrap items-center gap-2" @submit.prevent="submitSearch">
@@ -316,7 +315,6 @@ const quota = computed(() => props.quotaReport?.quota || null);
         </div>
 
         <div v-else-if="tab === 'weekly'" class="space-y-3">
-            <p class="ui-muted text-sm">{{ t('creditsHint') }}</p>
             <div class="flex flex-wrap items-center gap-2">
                 <BotSwitcher :bots="bots" :current-bot="currentBot" :redirect="switcherRedirect" />
             </div>

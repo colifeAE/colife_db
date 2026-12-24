@@ -30,6 +30,7 @@ class NotifyTelegramOnScheduledTaskFailed
         'payments:collect',
         'alma:collect',
         'landlord-finance:collect',
+        'airbnb:collect',
     ];
 
     public function __construct(

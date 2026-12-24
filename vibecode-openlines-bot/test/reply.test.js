@@ -12,6 +12,7 @@ import {
   parseModelReply,
   shouldHandleMessageEvent,
   shouldInspectMessageAuthor,
+  staffPickedOpenlineSession,
   stripIgnoreMessages,
   userHasAuthorFlags,
   wantsBookingHandoff,
@@ -316,6 +317,12 @@ test('staff author is inspected before text filters', () => {
     }),
     false,
   );
+});
+
+test('staff pickup is the session operator not being this bot', () => {
+  assert.equal(staffPickedOpenlineSession({ operatorId: 47785 }, 47785), false);
+  assert.equal(staffPickedOpenlineSession({ operatorId: null }, 47785), false);
+  assert.equal(staffPickedOpenlineSession({ operatorId: 14621 }, 47785), true);
 });
 
 test('model reply parsing and outside-kb handoff', () => {

@@ -224,6 +224,21 @@ export function authorFlagsConclusive(user) {
 }
 
 /**
+ * True when the open-line session operator is no longer this bot.
+ *
+ * @param {{ operatorId?: number|string|null }|null|undefined} session
+ * @param {number|string|null|undefined} botId
+ * @returns {boolean}
+ */
+export function staffPickedOpenlineSession(session, botId) {
+  const operatorId = Number(session?.operatorId);
+  const bot = Number(botId);
+  if (!Number.isFinite(operatorId) || operatorId <= 0) return false;
+  if (!Number.isFinite(bot) || bot <= 0) return false;
+  return operatorId !== bot;
+}
+
+/**
  * Portal employee in an open-line chat (not the OL client and not a bot).
  *
  * @param {object|null|undefined} user
@@ -362,6 +377,36 @@ export function detectLang(text) {
 }
 
 /**
+ * Date / month / number-only client text must not switch reply language.
+ *
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function isLanguageNeutralUtterance(text) {
+  let t = String(text || '').trim().toLowerCase();
+  if (!t) return true;
+  t = t.replace(
+    /\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b/gi,
+    ' ',
+  );
+  t = t.replace(
+    /(?:январ[ьяе]?|феврал[ьяе]?|март(?:а|е)?|апрел[ьяе]?|ма[йяе]|июн[ьяе]?|июл[ьяе]?|август(?:а|е)?|сентябр[ьяе]?|октябр[ьяе]?|ноябр[ьяе]?|декабр[ьяе]?)/gi,
+    ' ',
+  );
+  t = t.replace(
+    /\b(?:early|mid|middle|late|beginning|end|of|the|in|on|from|by|next|this)\b/gi,
+    ' ',
+  );
+  t = t.replace(/(?:начало|середина|конец|середин[аеу]|начал[аеу]|конц[аеу])/gi, ' ');
+  t = t.replace(/(?:^|\s)(?:в|во|с|со|до|по|на|к)(?=\s|$)/gi, ' ');
+  t = t.replace(/[0-9０-９]+(?:st|nd|rd|th)?/gi, ' ');
+  t = t.replace(/[./,\-–—:年月日号號]/g, ' ');
+  t = t.replace(/[一二三四五六七八九十〇零]+/g, ' ');
+  t = t.replace(/[^\p{L}]+/gu, ' ').trim();
+  return t === '';
+}
+
+/**
  * Infer sticky reply language from prior user transcript lines.
  *
  * @param {string[]|null|undefined} transcript
@@ -372,7 +417,9 @@ export function detectLangFromTranscript(transcript) {
   for (let i = transcript.length - 1; i >= 0; i -= 1) {
     const line = String(transcript[i] || '');
     if (!line.startsWith('User: ')) continue;
-    const hit = detectLang(line.slice(6));
+    const body = line.slice(6);
+    if (isLanguageNeutralUtterance(body)) continue;
+    const hit = detectLang(body);
     if (hit) return hit;
   }
   return null;

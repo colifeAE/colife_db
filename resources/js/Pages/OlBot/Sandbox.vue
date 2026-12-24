@@ -4,7 +4,7 @@ import OlBotLayout from './OlBotLayout.vue';
 import BotSwitcher from './components/BotSwitcher.vue';
 import ResponseAnalysisDrawer from './components/ResponseAnalysisDrawer.vue';
 import { useOlBotI18n } from './composables/useOlBotI18n';
-import { buildAnalysisSteps, hasAnalysis } from './utils/analysis';
+import { buildAnalysisView, hasAnalysis, previousClientText } from './utils/analysis';
 import { formatSandboxBodyHtml } from './utils/formatSandboxBody';
 
 const props = defineProps({
@@ -32,6 +32,7 @@ const sessionsList = ref([...(props.sessions || [])]);
 
 const analysisOpen = ref(false);
 const analysisSteps = ref([]);
+const analysisSummary = ref(null);
 const analysisTotalSec = ref(null);
 const inputRef = ref(null);
 /** @type {ReturnType<typeof setInterval>|null} */
@@ -73,7 +74,13 @@ watch(
  * @param {object} msg
  */
 function openAnalysis(msg) {
-    analysisSteps.value = buildAnalysisSteps(msg.meta, msg.body, msg.response_sec);
+    const view = buildAnalysisView(msg.meta, msg.body, msg.response_sec, {
+        clientText: previousClientText(messages.value, msg),
+        credits: msg.credits,
+        model: msg.meta?.model,
+    });
+    analysisSteps.value = view.steps;
+    analysisSummary.value = view.summary;
     analysisTotalSec.value = msg.response_sec == null ? null : Number(msg.response_sec);
     analysisOpen.value = true;
 }
@@ -612,6 +619,7 @@ function bubbleClass(role) {
             :open="analysisOpen"
             :title="t('responseAnalysis')"
             :steps="analysisSteps"
+            :summary="analysisSummary"
             :total-sec="analysisTotalSec"
             @close="analysisOpen = false"
         />

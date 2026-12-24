@@ -39,11 +39,11 @@ export async function getEvents(apiKey, botId, query = {}) {
   return vibeFetch(apiKey, `/bots/${botId}/events${suffix}`);
 }
 
-/** @type {{ sendMessage?: Function, handoffToOperator?: Function, findOpenlineDealId?: Function, listChatUsers?: Function, getPortalUser?: Function }|null} */
+/** @type {{ sendMessage?: Function, handoffToOperator?: Function, findOpenlineDealId?: Function, findOpenlineSessionsByChatIds?: Function, listChatUsers?: Function, getPortalUser?: Function }|null} */
 let testHooks = null;
 
 /**
- * @param {{ sendMessage?: Function, handoffToOperator?: Function, findOpenlineDealId?: Function, listChatUsers?: Function, getPortalUser?: Function }|null} hooks
+ * @param {{ sendMessage?: Function, handoffToOperator?: Function, findOpenlineDealId?: Function, findOpenlineSessionsByChatIds?: Function, listChatUsers?: Function, getPortalUser?: Function }|null} hooks
  */
 export function setVibeTestHooks(hooks) {
   testHooks = hooks;
@@ -128,6 +128,44 @@ export async function findOpenlineDealId(apiKey, chatId) {
     offset += limit;
   }
   return null;
+}
+
+/**
+ * Latest open-line sessions for the given chat ids.
+ *
+ * @param {string} apiKey
+ * @param {Array<string|number>} chatIds
+ * @returns {Promise<Map<string, object>>}
+ */
+export async function findOpenlineSessionsByChatIds(apiKey, chatIds) {
+  if (testHooks?.findOpenlineSessionsByChatIds) {
+    return testHooks.findOpenlineSessionsByChatIds(apiKey, chatIds);
+  }
+  const wanted = new Set(
+    (Array.isArray(chatIds) ? chatIds : [])
+      .map((id) => String(id || '').trim())
+      .filter(Boolean),
+  );
+  /** @type {Map<string, object>} */
+  const found = new Map();
+  if (!wanted.size) return found;
+  const limit = 100;
+  let offset = 0;
+  for (let page = 0; page < 20 && found.size < wanted.size; page += 1) {
+    const search = await vibeFetch(apiKey, '/openlines/sessions/search', {
+      method: 'POST',
+      body: JSON.stringify({ limit, offset }),
+    });
+    const sessions = Array.isArray(search?.data?.sessions) ? search.data.sessions : [];
+    for (const row of sessions) {
+      const chatId = String(row?.chatId || '').trim();
+      if (!chatId || !wanted.has(chatId) || found.has(chatId)) continue;
+      found.set(chatId, row);
+    }
+    if (!search?.data?.hasNextPage || sessions.length === 0) break;
+    offset += limit;
+  }
+  return found;
 }
 
 /**

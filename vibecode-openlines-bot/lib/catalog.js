@@ -6,6 +6,22 @@ const TEST_LISTING_UIDS = new Set(
   (olBotConfig.testListingUids || []).map((uid) => String(uid).trim()).filter(Boolean),
 );
 
+/** @type {Promise<void>} */
+let catalogSyncTail = Promise.resolve();
+
+/**
+ * Serialize catalog writes: AE and HK refresh the same table at worker start.
+ *
+ * @template T
+ * @param {() => Promise<T>} fn
+ * @returns {Promise<T>}
+ */
+function withCatalogSyncLock(fn) {
+  const run = catalogSyncTail.then(fn, fn);
+  catalogSyncTail = run.then(() => undefined, () => undefined);
+  return run;
+}
+
 /**
  * Test catalog listings are stored and shown in admin, but not offered to clients.
  *
@@ -597,7 +613,7 @@ export async function syncApartmentsToDb(apartments, updatedAt, portalId, synced
   if (!Array.isArray(apartments) || !apartments.length) {
     throw new Error('syncApartmentsToDb refused empty catalog');
   }
-  await withTransaction(async (conn) => {
+  await withCatalogSyncLock(() => withTransaction(async (conn) => {
     await conn.execute('DELETE FROM ol_bot_apartments WHERE portal_id = ?', [portal]);
     for (const item of apartments) {
       await conn.execute(
@@ -630,7 +646,7 @@ export async function syncApartmentsToDb(apartments, updatedAt, portalId, synced
         ],
       );
     }
-  });
+  }));
 }
 
 /**

@@ -9,13 +9,18 @@ import {
   nonTargetTurnShouldLeave,
   nextMissingQualifyNoticeKey,
   unansweredQualifyFlexDue,
+  qualifyRefusalDue,
+  looksLikeQualifyRefusal,
   nextOobTypeDown,
   oobApartmentLadderExhausted,
+  oobCloseDue,
   oobLeaveGate,
+  oobSharingAskDue,
   sharingLeaveGate,
   unitFitLeaveGate,
 } from '../lib/answerGuard.js';
 import { createDialogState } from '../lib/state.js';
+import { applyClientQualifyExtract, validateClientQualifyExtract } from '../lib/qualifyExtract.js';
 import { executeTool } from '../lib/tools.js';
 import { emptySearchSafetyReply } from '../lib/bot.js';
 import { warmTestHandbooks } from './helpers.js';
@@ -76,6 +81,7 @@ test('guardMakeAnswer blocks re-ask of known period/budget', () => {
   const blocked = guardMakeAnswer(state, 'How long are you planning to stay?', {});
   assert.equal(blocked.ok, false);
   assert.equal(blocked.error, 'reask_known_field');
+  assert.match(blocked.agentInstruction, /Keep answering the client's question/);
 });
 
 test('guardMakeAnswer blocks catalog offer before budget', () => {
@@ -99,6 +105,37 @@ test('guardMakeAnswer blocks catalog offer before budget', () => {
     ).ok,
     true,
   );
+});
+
+test('missing stay blocks asking type or budget first', () => {
+  const state = createDialogState();
+  state.routingMoveInDate = '31-12-2026';
+  const blocked = guardMakeAnswer(
+    state,
+    'What type of accommodation are you looking for, and what is your monthly budget?',
+  );
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.error, 'period_required');
+  const asked = guardMakeAnswer(
+    state,
+    'How long are you planning to stay, and what type of accommodation do you need?',
+  );
+  assert.equal(asked.ok, true);
+  state.period = 3;
+  const skipType = guardMakeAnswer(state, 'What is your monthly budget?');
+  assert.equal(skipType.ok, false);
+  assert.equal(skipType.error, 'type_required');
+});
+
+test('booked claim is blocked when the client named only a listing price', () => {
+  const state = createDialogState();
+  state.transcript = ['User: interested in the $8400 property'];
+  const blocked = guardMakeAnswer(
+    state,
+    'That specific unit is already booked. When are you planning to move in?',
+  );
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.error, 'invented_unit_status');
 });
 
 test('missing move-in blocks asking stay or budget first', () => {
@@ -156,6 +193,7 @@ test('reask blocks residents/unit/area when already known', () => {
 test('guardMakeAnswer requires links after search and fixes plural for N=1', () => {
   const state = createDialogState();
   state.budget = 20000;
+  state.period = 3;
   state.routingMoveInDate = '15-01-2027';
   state.shownLinks = ['https://colife.hk/tproduct/1'];
   const noLink = guardMakeAnswer(state, 'Here are several options for you.', {
@@ -183,6 +221,7 @@ test('guardMakeAnswer requires links after search and fixes plural for N=1', () 
 test('guardMakeAnswer requires every search hit link, not just one', () => {
   const state = createDialogState();
   state.budget = 10000;
+  state.period = 3;
   state.routingMoveInDate = '15-01-2027';
   const links = [
     'https://colife.hk/tproduct/653301849363-single-room-beech-street-olympic',
@@ -203,6 +242,113 @@ test('guardMakeAnswer requires every search hit link, not just one', () => {
     { searchedThisTurn: true, lastSearchCount: 3, lastSearchLinks: links },
   );
   assert.equal(full.ok, true);
+});
+
+test('over-budget batch reply opens with the slightly-above-budget caption', () => {
+  const state = createDialogState();
+  state.language = 'ru';
+  state.budget = 10000;
+  state.period = 3;
+  state.routingMoveInDate = '15-01-2027';
+  const link = 'https://colife.hk/tproduct/1';
+  const runtime = {
+    searchedThisTurn: true,
+    lastSearchCount: 1,
+    lastSearchLinks: [link],
+    lastSearchApartments: [{ apartment: { link, price: 12000, priceForPeriod: 12000 } }],
+  };
+  const bare = guardMakeAnswer(
+    state,
+    `Юнит 12: ${link} — 12000 HKD. Студия в Kennedy Town.`,
+    runtime,
+  );
+  assert.equal(bare.ok, true);
+  assert.match(bare.text, /Могу предложить варианты немного выше бюджета/);
+  assert.match(bare.text, /Как вам такой вариант/);
+  assert.match(bare.text, /12000 HKD/);
+
+  const already = guardMakeAnswer(
+    state,
+    `Могу предложить варианты немного выше бюджета. ${link} — 12000 HKD. Как вам такой вариант?`,
+    runtime,
+  );
+  assert.equal(already.ok, true);
+  assert.equal((already.text.match(/Могу предложить варианты немного выше бюджета/g) || []).length, 1);
+});
+
+test('stay date and type offer replies open with the matching caption', () => {
+  const link = 'https://colife.hk/tproduct/31';
+  const runtime = {
+    searchedThisTurn: true,
+    lastSearchCount: 1,
+    lastSearchLinks: [link],
+    lastSearchApartments: [{ apartment: { link, price: 12000, priceForPeriod: 12000 } }],
+  };
+
+  const stay = createDialogState();
+  stay.language = 'ru';
+  stay.budget = 10000;
+  stay.period = 5;
+  stay.routingMoveInDate = '15-01-2027';
+  stay.extras.emptySearchOffered = { kind: 'period', period: 12 };
+  const stayReply = guardMakeAnswer(
+    stay,
+    `Юнит 31: ${link} — 12000 HKD. Комната в Sai Ying Pun.`,
+    runtime,
+  );
+  assert.equal(stayReply.ok, true);
+  assert.match(stayReply.text, /Могу предложить вариант с другим сроком проживания — 12 мес/);
+  assert.doesNotMatch(stayReply.text, /выше бюджета/);
+
+  const date = createDialogState();
+  date.language = 'ru';
+  date.budget = 10000;
+  date.period = 6;
+  date.routingMoveInDate = '15-03-2027';
+  date.extras.emptySearchOffered = { kind: 'move_in', moveIn: '15-04-2027' };
+  const dateReply = guardMakeAnswer(
+    date,
+    `Юнит 31: ${link} — 12000 HKD. Комната в Sai Ying Pun.`,
+    runtime,
+  );
+  assert.equal(dateReply.ok, true);
+  assert.match(dateReply.text, /Могу предложить вариант с другой датой заезда — 15-04-2027/);
+  assert.doesNotMatch(dateReply.text, /выше бюджета/);
+
+  const type = createDialogState();
+  type.language = 'ru';
+  type.budget = 25000;
+  type.period = 3;
+  type.routingMoveInDate = '15-01-2027';
+  type.extras.emptySearchOffered = { kind: 'type', types: [0] };
+  const typeReply = guardMakeAnswer(
+    type,
+    `Юнит 31: ${link} — 22900 HKD. Студия в Kennedy Town.`,
+    {
+      searchedThisTurn: true,
+      lastSearchCount: 1,
+      lastSearchLinks: [link],
+      lastSearchApartments: [{ apartment: { link, price: 22900, priceForPeriod: 22900 } }],
+    },
+  );
+  assert.equal(typeReply.ok, true);
+  assert.match(typeReply.text, /Могу предложить вариант другого типа/);
+
+  const empty = createDialogState();
+  empty.language = 'en';
+  empty.budget = 8000;
+  empty.period = 3;
+  empty.routingMoveInDate = '15-01-2027';
+  empty.extras.emptySearchOffered = { kind: 'move_in', moveIn: '30-01-2027' };
+  empty.extras.lastSearchNotFound = true;
+  empty.extras.emptySearchProbe = { kind: null };
+  const emptyReply = guardMakeAnswer(
+    empty,
+    'No apartments or studios fit these filters. Would you consider a room in a coliving apartment?',
+    { searchedThisTurn: true, lastSearchCount: 0, lastSearchApartments: [] },
+  );
+  assert.equal(emptyReply.ok, true);
+  assert.doesNotMatch(emptyReply.text, /different move-in date/i);
 });
 
 test('oobLeaveGate blocks leave before min quote and studio step', async () => {
@@ -232,6 +378,60 @@ test('oobLeaveGate blocks leave before min quote and studio step', async () => {
   const runtime = { pendingAnswers: [], pendingHandoff: null };
   const leave = await executeTool(state, 'leave_chat', { reason: 'done' }, runtime);
   assert.equal(leave.left, true);
+});
+
+test('shown studio exhausts the apartment ladder even if saved type stays 3BR', () => {
+  const state = createDialogState();
+  state.activeScenario = 'out_of_budget';
+  state.category = 'out_of_budget';
+  state.types = [3];
+  state.budget = 10000;
+  state.period = 3;
+  state.extras.oobMinQuoted = true;
+  state.extras.oobBudgetFlexSearched = true;
+  state.extras.oobAreaDropped = true;
+  state.extras.oobStayConsidered = true;
+  state.extras.oobStudioOffered = true;
+  state.extras.catalogMinPrice = 9920;
+  state.extras.lastSearchNotFound = true;
+  assert.equal(oobApartmentLadderExhausted(state), true);
+  assert.equal(oobSharingAskDue(state), false);
+  assert.equal(oobCloseDue(state), true);
+  assert.equal(oobLeaveGate(state), null);
+});
+
+test('sharing question is allowed after the apartment ladder when budget is below catalog min', () => {
+  const state = createDialogState();
+  state.language = 'en';
+  state.activeScenario = 'out_of_budget';
+  state.category = 'out_of_budget';
+  state.apartmentType = '3_bedroom';
+  state.types = [3];
+  state.budget = 8000;
+  state.period = 3;
+  state.routingMoveInDate = '15-01-2027';
+  state.extras.oobMinQuoted = true;
+  state.extras.oobBudgetFlexSearched = true;
+  state.extras.oobAreaDropped = true;
+  state.extras.oobStayConsidered = true;
+  state.extras.oobStudioOffered = true;
+  state.extras.catalogMinPrice = 9920;
+  state.extras.lastSearchNotFound = true;
+  state.extras.emptySearchProbe = { kind: null };
+  assert.equal(oobSharingAskDue(state), true);
+  const blocked = guardMakeAnswer(
+    state,
+    'No apartments match. Would you like to raise the budget?',
+    { searchedThisTurn: true, lastSearchCount: 0 },
+  );
+  assert.equal(blocked.ok, false);
+  const ok = guardMakeAnswer(
+    state,
+    'No apartments or studios fit these filters. Would you consider a room in a coliving apartment?',
+    { searchedThisTurn: true, lastSearchCount: 0 },
+  );
+  assert.equal(ok.ok, true);
+  assert.equal(oobLeaveGate(state)?.error, 'oob_sharing_required');
 });
 
 test('make_answer tool applies guard', async () => {
@@ -311,6 +511,10 @@ test('qualify_lead ignores invented stay and model dealId', async () => {
   assert.notEqual(invented.category, 'supertarget');
 
   state.transcript.push('User: I can stay 3 months');
+  applyClientQualifyExtract(
+    state,
+    validateClientQualifyExtract('I can stay 3 months', { period_months: 3 }),
+  );
   const stated = await executeTool(
     state,
     'qualify_lead',
@@ -346,6 +550,7 @@ test('set_wikibot_in_chat_status connected is no-op when already connected', asy
 test('language mismatch blocks EN reply when state.language=ru', () => {
   const state = createDialogState();
   state.language = 'ru';
+  state.period = 3;
   state.routingMoveInDate = '15-02-2027';
   assert.equal(isLanguageMismatch(state, 'Sure, I can help you find an apartment today.'), true);
   const blocked = guardMakeAnswer(state, 'Sure, I can help you find an apartment today.', {});
@@ -384,6 +589,7 @@ test('short EN reply blocked when language=ru', () => {
 test('RU plural options for N=1 uses unicode boundary', () => {
   const state = createDialogState();
   state.budget = 20000;
+  state.period = 3;
   state.routingMoveInDate = '15-01-2027';
   state.shownLinks = ['https://colife.hk/tproduct/1'];
   const fixed = guardMakeAnswer(
@@ -503,6 +709,7 @@ test('oob make_answer must include budget gap numbers', () => {
   state.activeScenario = 'out_of_budget';
   state.category = 'out_of_budget';
   state.budget = 5000;
+  state.period = 3;
   state.routingMoveInDate = '15-02-2027';
   state.extras.oobMinQuoted = true;
   state.extras.lastMinPrice = 8000;
@@ -518,6 +725,7 @@ test('oob make_answer must include budget gap numbers', () => {
   stateEn.activeScenario = 'out_of_budget';
   stateEn.category = 'out_of_budget';
   stateEn.budget = 20000;
+  stateEn.period = 3;
   stateEn.routingMoveInDate = '15-02-2027';
   stateEn.extras.oobMinQuoted = true;
   stateEn.extras.lastMinPrice = 22900;
@@ -534,6 +742,7 @@ test('oob make_answer must include budget gap numbers', () => {
   sharing.category = 'out_of_budget';
   sharing.apartmentType = 'room';
   sharing.budget = 20000;
+  sharing.period = 3;
   sharing.routingMoveInDate = '15-02-2027';
   sharing.extras.oobMinQuoted = true;
   sharing.extras.lastMinPrice = 22900;
@@ -543,6 +752,42 @@ test('oob make_answer must include budget gap numbers', () => {
     {},
   );
   assert.equal(roomAsk.ok, true);
+
+  const single = createDialogState();
+  single.language = 'en';
+  single.activeScenario = 'out_of_budget';
+  single.category = 'out_of_budget';
+  single.apartmentType = 'single_room';
+  single.types = [10, 11];
+  single.budget = 7800;
+  single.period = 6;
+  single.routingMoveInDate = '15-01-2027';
+  single.extras.oobMinQuoted = true;
+  single.extras.lastMinPrice = 12500;
+  single.shownLinks = ['https://colife.hk/tproduct/174551195692-single-room-college-view-mansion-sai-yin'];
+  const afterOffer = guardMakeAnswer(
+    single,
+    'Which of these options would you like to view or book?',
+    {},
+  );
+  assert.equal(afterOffer.ok, true);
+
+  const singleBare = createDialogState();
+  singleBare.language = 'en';
+  singleBare.activeScenario = 'out_of_budget';
+  singleBare.category = 'out_of_budget';
+  singleBare.apartmentType = 'single_room';
+  singleBare.budget = 7800;
+  singleBare.period = 6;
+  singleBare.routingMoveInDate = '15-01-2027';
+  singleBare.extras.oobMinQuoted = true;
+  singleBare.extras.lastMinPrice = 12500;
+  const singleAsk = guardMakeAnswer(
+    singleBare,
+    'Which of these options would you like to view or book?',
+    {},
+  );
+  assert.equal(singleAsk.ok, true);
 });
 
 test('language switches only on explicit request', () => {
@@ -613,6 +858,28 @@ test('OOB catalog-min answer is not blocked by empty_search guard', () => {
   assert.equal(blocked.ok, false);
   assert.equal(blocked.error, 'oob_gap_required');
   assert.equal(state2.extras.oobGapTold, undefined);
+
+  const offered = createDialogState();
+  offered.language = 'en';
+  offered.budget = 10000;
+  offered.period = 1;
+  offered.routingMoveInDate = '15-02-2027';
+  offered.apartmentType = 'apartment';
+  offered.types = [0];
+  offered.category = 'out_of_budget';
+  offered.activeScenario = 'out_of_budget';
+  offered.extras.oobMinQuoted = true;
+  offered.extras.lastMinPrice = 12000;
+  const listed = guardMakeAnswer(
+    offered,
+    'There is an option at 12,000 HKD: https://colife.hk/tproduct/1 Would this suit you?',
+    {
+      searchedThisTurn: true,
+      lastSearchCount: 1,
+      lastSearchLinks: ['https://colife.hk/tproduct/1'],
+    },
+  );
+  assert.equal(listed.ok, true);
 });
 
 test('empty search must state reason before flex; apartment-only blocks room push', () => {
@@ -691,7 +958,7 @@ test('empty-search answer must follow the proven probe', () => {
   assert.equal(wrong.error, 'empty_search_probe_required');
   const ok = guardMakeAnswer(
     state,
-    'Nothing matched your filters for that move-in date. Can you move in by 05-01-2027?',
+    'Nothing matched your filters for that move-in date. Closest options appear for move-in 05-01-2027. Would that date work?',
     { searchedThisTurn: true, lastSearchCount: 0 },
   );
   assert.equal(ok.ok, true);
@@ -714,7 +981,7 @@ test('empty-search answer must follow the proven probe', () => {
   assert.equal(stayBudget.error, 'empty_search_probe_required');
   const stayOk = guardMakeAnswer(
     stay,
-    'Nothing matched your filters. With a 12-month stay the catalog has options from 9120 HKD. Can you consider that stay length?',
+    'Nothing matched your filters. Closest catalog options need a 12-month stay from 9120 HKD. Would that stay work?',
     { searchedThisTurn: true, lastSearchCount: 0 },
   );
   assert.equal(stayOk.ok, true);
@@ -734,7 +1001,7 @@ test('empty-search answer must follow the proven probe', () => {
   oobStay.extras.emptySearchProbe = { kind: 'period', period: 12, count: 3, minPrice: 9120 };
   const oobStayOk = guardMakeAnswer(
     oobStay,
-    'Nothing matched your filters. With a 12-month stay the catalog has options from 9120 HKD. Can you consider that stay length?',
+    'Nothing matched your filters. Closest catalog options need a 12-month stay from 9120 HKD. Would that stay work?',
     { searchedThisTurn: true, lastSearchCount: 0 },
   );
   assert.equal(oobStayOk.ok, true);
@@ -833,6 +1100,14 @@ test('detectLang ignores digit-only and restores from transcript', async () => {
     ]),
     'ru',
   );
+  assert.equal(
+    detectLangFromTranscript([
+      'User: ищу комнату',
+      'Bot: Когда заезд?',
+      'User: 15 May 2027',
+    ]),
+    'ru',
+  );
 });
 
 test('period 0.5 still asks stay length after short_term', () => {
@@ -864,6 +1139,23 @@ test('unanswered qualify reply asks for flex catalog options', () => {
     unansweredQualifyFlexDue(state, 2, before, { ...after, period: true }),
     false,
   );
+});
+
+test('explicit qualify refusal stops unanswered flex', () => {
+  assert.equal(looksLikeQualifyRefusal("I don't know"), true);
+  assert.equal(looksLikeQualifyRefusal('не знаю'), true);
+  assert.equal(looksLikeQualifyRefusal('не скажу.'), true);
+  assert.equal(looksLikeQualifyRefusal('I don\'t know when I can move'), false);
+  assert.equal(looksLikeQualifyRefusal('не знаю точную дату'), false);
+  assert.equal(looksLikeQualifyRefusal('15 February'), false);
+  const state = createDialogState();
+  state.routingMoveInDate = '15-02-2027';
+  state.transcript = ['User: 15 February', 'Bot: What is your monthly budget?'];
+  assert.equal(qualifyRefusalDue(state, "I don't know"), true);
+  state.extras.qualifyRefused = true;
+  const before = { budget: false, period: false, move_in: true, type: false };
+  const after = { budget: false, period: false, move_in: true, type: false };
+  assert.equal(unansweredQualifyFlexDue(state, 2, before, after), false);
 });
 
 test('non_target turn with a client reply must leave', () => {
@@ -945,6 +1237,6 @@ test('blocked empty-search reply asks the proven move-in flex', async () => {
   const safety = await emptySearchSafetyReply(state, 'en', async () => 'Connecting a specialist.');
   assert.equal(safety.handoffReason, null);
   assert.equal(safety.safetyTag, 'empty_search_flex_safety');
-  assert.match(safety.notice, /move in by 31-01-2027/);
+  assert.match(safety.notice, /move-in 31-01-2027/);
   assert.equal(safety.notice.includes('preferred area'), false);
 });

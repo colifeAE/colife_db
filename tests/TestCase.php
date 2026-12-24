@@ -8,13 +8,14 @@ use RuntimeException;
 abstract class TestCase extends BaseTestCase
 {
     /**
-     * @return void
+     * @return \Illuminate\Foundation\Application
      */
-    protected function setUp(): void
+    public function createApplication()
     {
-        parent::setUp();
-
+        $app = parent::createApplication();
         $this->assertTestingDatabase();
+
+        return $app;
     }
 
     /**

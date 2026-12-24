@@ -16,9 +16,20 @@ Connecting a Colife specialist.
 
 ## tenant
 ### ru
-Понял, это вопрос по текущей аренде. Подключаю специалиста Colife.
+Это sales-чат. Пожалуйста, напишите ещё одно сообщение в наше приложение — там команда поддержки сразу ответит на ваш вопрос 🫶
 ### en
-Got it — this is about your current stay. Connecting a Colife specialist.
+Hey this is our sales chat, please send an additional message into our app, where our support team will immediately reply to your question 🫶
+
+## recruiting
+### ru
+Здравствуйте 🙌🏼
+Спасибо за интерес! Мы постоянно растём и ищем увлечённых специалистов. Если хотите присоединиться к команде, пришлите CV в PDF на info@colife.hk
+В теме письма укажите желаемую должность и полное имя. В сопроводительном письме нам важно узнать ваши основные достижения и мотивацию работать в Colife ☺️
+### en
+Hello 🙌🏼
+Thank you for your interest! We’re constantly growing and actively looking for interesting enthusiastic specialists. If you would like to join our team
+Please send your CV in pdf format to this email info@colife.hk
+Please indicate preferred position and your full name as the subject of the letter. In the cover letter we’re interested to know your main achievements and motivation reasons to work in Colife ☺️
 
 ## short_term
 ### ru
@@ -49,6 +60,12 @@ I could not answer right now. Connecting you to a specialist.
 Спасибо за обращение, хорошего дня!
 ### en
 Thank you for reaching out — have a great day!
+
+## postponed_goodbye
+### ru
+Спасибо за интерес. Будем рады помочь ближе к дате заезда. Если хотите следить за обновлениями, действующими скидками и новыми квартирами, можно подписаться на Instagram Colife Hong Kong: https://www.instagram.com/colife.hk
+### en
+Thank you for your interest. We will be happy to help closer to your move-in date. If you would like updates, current discounts and new apartments, you can follow Colife Hong Kong on Instagram: https://www.instagram.com/colife.hk
 
 ## postponed
 ### ru

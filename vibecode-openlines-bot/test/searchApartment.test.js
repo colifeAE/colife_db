@@ -7,6 +7,8 @@ import {
   extractDaysToCheckin,
   extractPeriodFromDateRange,
   extractSearchArgs,
+  convertStatedBudget,
+  statedBudgetCurrency,
   budgetPriceForSearch,
   getPriceToCheck,
   moveInDateFromDays,
@@ -22,7 +24,6 @@ import {
   wantsAllCatalogOptions,
   catalogMoveInMissKind,
   unitFitsMoveIn,
-  clientStatedPeriod,
   probeEmptySearchFlex,
   emptySearchProbeSafetyText,
 } from '../lib/searchApartment.js';
@@ -57,6 +58,7 @@ const sample = [
       { period: '12 months', price: '5499' },
     ],
     text: 'Studio in JVC',
+    unitNumber: '12.1',
   },
   {
     uid: '2',
@@ -121,8 +123,9 @@ test('unknown stay filters by headline price, not cheapest long-stay band', () =
     availableFrom: 'December',
   };
   assert.equal(budgetPriceForSearch(room, null), 10350);
-  const miss = searchApartments({ price: 9000, exclude_ids: [] }, [room]);
-  assert.equal(miss.error, 'not_found');
+  const over = searchApartments({ price: 9000, exclude_ids: [] }, [room]);
+  assert.equal(over.apartments?.[0]?.apartment?.apartmentId, 90);
+  assert.match(over.apartments?.[0]?.apartment?.comment || '', /higher|budget/i);
   const hit = searchApartments({ price: 10000, period: 12, exclude_ids: [] }, [room]);
   assert.equal(hit.apartments?.[0]?.apartment?.apartmentId, 90);
 });
@@ -167,6 +170,8 @@ test('searchApartments returns up to 3 and supports exclude_ids', () => {
   assert.equal(first.error, undefined);
   assert.ok((first.apartments || []).length >= 1);
   assert.equal(first.apartments[0].apartment.link, 'https://colife.ae/catalog/tproduct/1');
+  assert.equal(first.apartments[0].apartment.unitNumber, '12.1');
+  assert.equal(first.apartments[0].apartment.text, 'Studio in JVC');
 
   const second = searchApartments(
     { area: ['JVC'], types: [0], price: 7000, exclude_ids: [1] },
@@ -255,14 +260,25 @@ test('search can find yearly longterm by area/type', () => {
   assert.match(result.apartments[0].apartment.title, /Hamilton/);
 });
 
-test('not_found with min price instruction', () => {
+test('search returns closest over-budget options instead of asking to raise budget', () => {
   const result = searchApartments(
     { area: ['JVC'], types: [0], price: 1000, exclude_ids: [] },
     sample,
   );
+  assert.ok((result.apartments || []).length >= 1);
+  assert.equal(result.apartments[0].apartment.apartmentId, 1);
+  assert.match(result.apartments[0].apartment.comment || '', /higher|budget/i);
+  assert.match(result.agentInstruction || '', /alternative|over budget|differ/i);
+});
+
+test('not_found with min price instruction', () => {
+  const result = searchApartments(
+    { area: ['JVC'], types: [10], price: 1000, exclude_ids: [] },
+    sample,
+  );
   assert.equal(result.error, 'not_found');
-  assert.match(result.agentInstruction || '', /Do NOT hand off|flex|Matches only from/i);
-  assert.doesNotMatch(result.agentInstruction || '', /переведи на оператора/i);
+  assert.match(result.agentInstruction || '', /Do NOT hand off|flex/i);
+  assert.doesNotMatch(result.agentInstruction || '', /переведи на оператора|raise budget/i);
 });
 
 test('extracts days to checkin and unlimited budget', () => {
@@ -337,6 +353,16 @@ test('parses HKD and dollar budgets', () => {
   assert.equal(extractSearchArgs('I move in on 01/10/2027, budget 12000').price, 12000);
   assert.equal(extractSearchArgs('Change the area').areaFlexible, true);
   assert.equal(extractSearchArgs('Change area').areaFlexible, true);
+});
+
+test('parses USD budget and converts it to portal currency', () => {
+  assert.equal(statedBudgetCurrency('1,000 usd it can be really small'), 'USD');
+  assert.equal(extractSearchArgs('1,000 usd it can be really small').price, 1000);
+  assert.equal(extractSearchArgs('1,000 usd it can be really small').priceCurrency, 'USD');
+  assert.equal(extractSearchArgs('$12000').priceCurrency, undefined);
+  assert.equal(convertStatedBudget(1000, 'USD', 'HKD'), 7800);
+  assert.equal(convertStatedBudget(1000, 'USD', 'AED'), 3673);
+  assert.equal(convertStatedBudget(12000, null, 'HKD'), 12000);
 });
 
 test('noisy speech aliases for move-in type period', () => {
@@ -771,15 +797,11 @@ test('classify_budget_target target vs out_of_budget', () => {
   assert.equal(areaMiss.hasMatch, false);
 });
 
-test('clientStatedPeriod reads stay only from user lines', () => {
-  assert.equal(clientStatedPeriod(['User: Beginning of January under 10000']), null);
-  assert.equal(clientStatedPeriod(['User: I need 3 months']), 3);
-  assert.equal(clientStatedPeriod(['Bot: stay 1 month', 'User: early January']), null);
-});
-
 test('beginning of January resolves to the 1st', () => {
   assert.equal(extractDaysToCheckin('Beginning of January'), expectedDaysUntil(1, 1));
   assert.equal(extractDaysToCheckin('early January'), expectedDaysUntil(1, 1));
+  assert.equal(extractDaysToCheckin('mid January'), expectedDaysUntil(10, 1));
+  assert.equal(extractDaysToCheckin('late January'), expectedDaysUntil(20, 1));
   assert.equal(extractDaysToCheckin('начало января'), expectedDaysUntil(1, 1));
 });
 
@@ -889,8 +911,8 @@ test('next batch continues past the +10% flex cap', () => {
     priceVariants: [{ period: '1-3 months', price: String(row.price) }],
     availableFrom: 'December',
   }));
-  const capped = searchApartments({ price: 10000, types: [10], exclude_ids: [1] }, rooms);
-  assert.equal(capped.error, 'not_found');
+  const first = searchApartments({ price: 10000, types: [10], exclude_ids: [] }, rooms);
+  assert.equal(first.apartments?.[0]?.apartment?.apartmentId, 1);
   const next = searchApartments(
     { price: 10000, types: [10], exclude_ids: [1], nextBatch: true },
     rooms,
@@ -951,13 +973,14 @@ test('empty-search probe asks stay only when a longer stay opens options', () =>
     },
   ];
   const moveIn = moveInDateFromDays(10);
-  const miss = searchApartments({
+  const closest = searchApartments({
     types: [10],
     price: 9000,
     period: 5,
     move_in_date: moveIn,
   }, rooms);
-  assert.equal(miss.error, 'not_found');
+  assert.equal(closest.apartments?.[0]?.apartment?.apartmentId, 31);
+  assert.match(closest.apartments?.[0]?.apartment?.comment || '', /higher|budget/i);
   const probe = probeEmptySearchFlex({
     types: [10],
     price: 9000,
@@ -1023,8 +1046,30 @@ test('empty-search probe asks earlier move-in when budget cannot help', () => {
   assert.equal(budgetProbe.kind, 'move_in');
   assert.match(
     emptySearchProbeSafetyText(probe, 'en', 'HKD'),
-    new RegExp(`move in by ${probe.moveIn.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`),
+    new RegExp(`move-in ${probe.moveIn.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`),
   );
+});
+
+test('first search offers the closest option above budget', () => {
+  const rooms = [
+    {
+      uid: '41',
+      apartmentId: 41,
+      title: 'Single Room Sai Ying Pun',
+      link: 'https://colife.hk/tproduct/41',
+      area: 'Sai Ying Pun',
+      type: 'Single room',
+      rentType: 'R2R',
+      category: 'A',
+      price: 12000,
+      priceVariants: [{ period: '1-3 months', price: '12000' }],
+      availableFrom: 'December',
+    },
+  ];
+  const hit = searchApartments({ price: 10000, types: [10], exclude_ids: [] }, rooms);
+  assert.equal(hit.apartments?.[0]?.apartment?.apartmentId, 41);
+  assert.equal(hit.apartments?.[0]?.apartment?.price, 12000);
+  assert.match(hit.apartments?.[0]?.apartment?.comment || '', /higher|budget/i);
 });
 
 test('unanswered qualify flex omits missing budget and stay filters', () => {

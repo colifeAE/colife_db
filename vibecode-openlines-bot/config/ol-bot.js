@@ -13,6 +13,10 @@ export default {
     maxDays: 60,
     unlimitedBudget: 99999,
   },
+  fxUsd: {
+    HKD: 7.8,
+    AED: 3.6725,
+  },
   testListingUids: [
     '518952402443',
     '791862827053',

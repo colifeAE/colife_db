@@ -64,6 +64,8 @@ Schedule::command('landlord-finance:reconcile')
     ->dailyAt('06:30')
     ->timezone('Europe/Moscow');
 
+Schedule::command('airbnb:collect')->everyFiveMinutes()->withoutOverlapping(10);
+
 Schedule::command('bitrix:recover-stuck-pauses')->everyFiveMinutes();
 
 Schedule::command('telegram:health')->everyFifteenMinutes();

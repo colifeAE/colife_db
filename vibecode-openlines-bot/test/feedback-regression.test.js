@@ -7,11 +7,10 @@ import {
   activateScenario,
   enrichStateForLeave,
   applyClientMoveInDate,
-  hydrateStateFromText,
   isRobotOnlyMessage,
   languageSourceText,
 } from '../lib/scenarios.js';
-import { expectedMoveInDdMm, warmTestHandbooks } from './helpers.js';
+import { expectedMoveInDdMm, hydrateClientTurn, warmTestHandbooks } from './helpers.js';
 
 warmTestHandbooks();
 
@@ -51,7 +50,7 @@ function run(turns, moveInDates = []) {
     else if (!state.language) state.language = 'en';
     if (!isRobotOnlyMessage(text)) {
       if (moveInDates[i]) applyClientMoveInDate(state, moveInDates[i]);
-      hydrateStateFromText(state, text);
+      hydrateClientTurn(state, text);
     }
   }
   enrichStateForLeave(state);
@@ -215,7 +214,7 @@ test('feedback #13 immediate 4000 below catalog min → out_of_budget', () => {
   for (const text of ['Need to move immediately 4000']) {
     if (!isRobotOnlyMessage(text)) {
       applyClientMoveInDate(state, isoPlusDays(0));
-      hydrateStateFromText(state, text);
+      hydrateClientTurn(state, text);
     }
   }
   enrichStateForLeave(state);

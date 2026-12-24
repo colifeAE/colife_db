@@ -106,6 +106,14 @@ CallGear, Miro, ChatApp (другие линии) — даты оплаты из
 
 Маркеры: `payments:collect`, `ServicePay*`, `CollectServicePay`.
 
+### Airbnb HK
+
+Письма Airbnb с ящика хоста → сделки Sales на портале ГК. Ответы гостю из Битрикса в этот контур не входят.
+
+Подробности: [docs/AIRBNB.md](docs/AIRBNB.md).
+
+Маркеры: `airbnb:collect`, `Airbnb*`, `CollectAirbnbInbox`, `AIRBNB_*`.
+
 ## OPS one-off команды
 
 Ручные команды обслуживания (не в schedule): [docs/OPS_COMMANDS.md](docs/OPS_COMMANDS.md).

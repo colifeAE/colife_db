@@ -7,7 +7,7 @@ import {
   clampToMaxQuestions,
   enrichStateForLeave,
   extractUnitNumber,
-  hydrateStateFromText,
+  textHasListingHint,
   applyClientMoveInDate,
   computePostponedFromDate,
   isBareGreeting,
@@ -16,10 +16,10 @@ import {
   mergeOpeningGreeting,
   isPostponedMoveIn,
   languageSourceText,
-  hydrateStateFromTranscript,
   looksLikeAffirmative,
   looksLikeBothApartmentAndRoom,
   looksLikeNegative,
+  looksLikeJobIntent,
   looksLikeNonTarget,
   looksLikeRobotTemplate,
   looksLikeRoomRequest,
@@ -28,6 +28,8 @@ import {
   looksLikeCurrentResident,
   looksLikeHousingBreakage,
   looksLikeTenantIssue,
+  looksLikeCorporateAccommodation,
+  looksLikeTenantStayIssue,
   prepareClientAnswer,
   resolveApartmentType,
   stayDurationFromPeriod,
@@ -36,9 +38,16 @@ import {
 import { setApartmentsCache } from '../lib/catalog.js';
 import { buildUnitQuote, ensureUnitCatalogLookup, executeTool, handoffSearchGate } from '../lib/tools.js';
 import { unitFitsMoveIn } from '../lib/searchApartment.js';
-import { warmTestHandbooks } from './helpers.js';
+import { hydrateClientTranscript, hydrateClientTurn, warmTestHandbooks } from './helpers.js';
 
 warmTestHandbooks();
+
+/**
+ * @returns {string}
+ */
+function isoToday() {
+  return new Date().toISOString().slice(0, 10);
+}
 
 test('tproduct link and adults+child hydrate unit focus and family', () => {
   assert.equal(
@@ -76,7 +85,7 @@ test('tproduct link and adults+child hydrate unit focus and family', () => {
   assert.ok(hit);
   assert.equal(state.unitLookupStatus, 'found');
   assert.equal(state.unitNumber, '50.3');
-  hydrateStateFromText(state, 'https://colife.hk/tproduct/622255080413-single-room-sai-ying-pun 2 adults+ 1 child', {
+  hydrateClientTurn(state, 'https://colife.hk/tproduct/622255080413-single-room-sai-ying-pun 2 adults+ 1 child', {
     postponedFromDate: '2027-04-18',
   });
   assert.equal(state.residents, 'family');
@@ -104,7 +113,7 @@ test('room request ignores N-bedroom apartments', () => {
 
 test('specific unit with ensuite room stays off sharing route', () => {
   const state = createDialogState();
-  hydrateStateFromText(state, 'Interested in ensuite room unit 42.2 in Causeway Bay');
+  hydrateClientTurn(state, 'Interested in ensuite room unit 42.2 in Causeway Bay');
   assert.equal(state.unitNumber, '42.2');
   assert.notEqual(state.activeScenario, 'sharing');
   assert.notEqual(state.apartmentType, 'room');
@@ -112,7 +121,7 @@ test('specific unit with ensuite room stays off sharing route', () => {
   const withUnit = createDialogState();
   withUnit.unitNumber = '42.2';
   withUnit.unitLookupStatus = 'found';
-  hydrateStateFromText(withUnit, 'Yes, ensuite room please for 2 months');
+  hydrateClientTurn(withUnit, 'Yes, ensuite room please for 2 months');
   assert.notEqual(withUnit.activeScenario, 'sharing');
 });
 
@@ -159,12 +168,12 @@ test('weekly stay maps to 1-14 days', () => {
 test('hydrate overwrites move-in and type from latest utterance', () => {
   const state = createDialogState();
   applyClientMoveInDate(state, '2027-01-10');
-  hydrateStateFromText(state, '1 bedroom next week');
+  hydrateClientTurn(state, '1 bedroom next week');
   assert.deepEqual(state.types, [1]);
   assert.equal(state.apartmentType, '1_bedroom');
   assert.equal(state.routingMoveInDate, '10-01-2027');
 
-  hydrateStateFromText(state, '2 bedroom for 3 months');
+  hydrateClientTurn(state, '2 bedroom for 3 months');
   assert.deepEqual(state.types, [2]);
   assert.equal(state.apartmentType, '2_bedroom');
   assert.equal(state.period, 3);
@@ -172,7 +181,7 @@ test('hydrate overwrites move-in and type from latest utterance', () => {
 
 test('hydrate ignores dashed quote of previous bot message', () => {
   const state = createDialogState();
-  hydrateStateFromText(
+  hydrateClientTurn(
     state,
     [
       '------------------------------------------------------',
@@ -201,11 +210,15 @@ test('language source ignores robot RU wrapper', () => {
   assert.equal(languageSourceText(robot), null);
   assert.equal(languageSourceText(`${robot} Yes`), 'Yes');
   assert.equal(languageSourceText('english please'), 'english please');
+  assert.equal(languageSourceText('15 May 2027'), null);
+  assert.equal(languageSourceText('20 December'), null);
+  assert.equal(languageSourceText('в мае'), null);
+  assert.equal(languageSourceText('I need May'), 'I need May');
 });
 
 test('leave snapshot keeps room when sharing without types', () => {
   const state = createDialogState();
-  hydrateStateFromText(state, 'master-room next week 4k');
+  hydrateClientTurn(state, 'master-room next week 4k');
   enrichStateForLeave(state);
   assert.equal(state.activeScenario, 'sharing');
   assert.equal(state.extras.leaveSnapshot.apartment_type, 'room');
@@ -312,7 +325,7 @@ test('unit in catalog blocks postponed auto-route on same turn', () => {
   state.unitNumber = '72.1';
   ensureUnitCatalogLookup(state);
   applyClientMoveInDate(state, '2027-05-15');
-  hydrateStateFromText(state, 'unit 72.1 from 15 May 2027 for 5 months', {
+  hydrateClientTurn(state, 'unit 72.1 from 15 May 2027 for 5 months', {
     postponedFromDate: '2027-04-01',
   });
   assert.equal(state.unitLookupStatus, 'found');
@@ -328,7 +341,7 @@ test('unit number in text blocks postponed even when catalog miss', () => {
   state.extras.portalId = 2;
   state.extras.postponedFromDate = '2027-04-01';
   applyClientMoveInDate(state, '2027-05-15');
-  hydrateStateFromText(state, 'I want unit 66.3 from 15 May 2027 for 5 months', {
+  hydrateClientTurn(state, 'I want unit 66.3 from 15 May 2027 for 5 months', {
     postponedFromDate: '2027-04-01',
   });
   assert.equal(state.unitNumber, '66.3');
@@ -342,12 +355,14 @@ test('vacancies and cooperation route to non_target in hydrate', () => {
   assert.equal(looksLikeNonTarget('please can you send me open vacations?'), true);
   assert.equal(looksLikeNonTarget('no, im searching for a job'), true);
   assert.equal(looksLikeNonTarget('looking for vacation rental next week'), false);
+  assert.equal(looksLikeJobIntent('Hello, any job vacancies?'), true);
+  assert.equal(looksLikeJobIntent('здравствуйте! рассматриваете сотрудничества?'), false);
   const state = createDialogState();
-  hydrateStateFromText(state, 'Hello, any job vacancies?');
+  hydrateClientTurn(state, 'Hello, any job vacancies?');
   assert.equal(state.activeScenario, 'non_target');
   assert.equal(state.category, 'non_target');
   const job = createDialogState();
-  hydrateStateFromText(job, 'hello please can you send me open vacations?');
+  hydrateClientTurn(job, 'hello please can you send me open vacations?');
   assert.equal(job.activeScenario, 'non_target');
   assert.equal(job.category, 'non_target');
 });
@@ -374,8 +389,12 @@ test('tenant breakage routes to non_target and leave is allowed', async () => {
   assert.equal(looksLikeTenantIssue('у вас сайт не работает'), false);
   assert.equal(looksLikeTenantIssue('живу у вас, хочу ещё квартиру'), false);
   assert.equal(looksLikeTenantIssue('здравствуйте! у меня в квартире поломка'), true);
+  assert.equal(looksLikeTenantStayIssue('I want to renew my lease'), true);
+  assert.equal(looksLikeTenantIssue('I want to renew my lease'), true);
+  assert.equal(looksLikeTenantIssue('нужно продлить договор'), true);
+  assert.equal(looksLikeTenantIssue('хочу ещё квартиру'), false);
   const state = createDialogState();
-  hydrateStateFromText(state, 'Я уже живу в вашей квартире, поломка — течёт вода');
+  hydrateClientTurn(state, 'Я уже живу в вашей квартире, поломка — течёт вода');
   assert.equal(state.activeScenario, 'non_target');
   assert.equal(state.category, 'non_target');
   assert.equal(state.extras.tenantIssue, true);
@@ -391,9 +410,9 @@ test('tenant breakage routes to non_target and leave is allowed', async () => {
 
 test('tenant hints accumulate across turns', () => {
   const state = createDialogState();
-  hydrateStateFromText(state, 'здравствуйте! поломка крана');
+  hydrateClientTurn(state, 'здравствуйте! поломка крана');
   assert.equal(state.extras.housingBreakageHint, true);
-  hydrateStateFromText(state, 'я уже живу в вашей квартире');
+  hydrateClientTurn(state, 'я уже живу в вашей квартире');
   assert.equal(state.extras.tenantResidentHint, true);
   assert.equal(state.activeScenario, 'non_target');
   assert.equal(state.extras.tenantIssue, true);
@@ -403,7 +422,7 @@ test('May move-in before sharing routes postponed', () => {
   const state = createDialogState();
   state.extras.postponedFromDate = '2027-04-01';
   applyClientMoveInDate(state, '2027-05-15');
-  hydrateStateFromText(state, 'Need a master-room from 15 May 2027', {
+  hydrateClientTurn(state, 'Need a master-room from 15 May 2027', {
     postponedFromDate: '2027-04-01',
   });
   assert.equal(state.activeScenario, 'postponed');
@@ -419,7 +438,7 @@ test('postponed step6: нет keeps far date, да exits to main', () => {
   keep.routingMoveInDate = '20-05-2027';
   keep.extras.postponedFromDate = '2027-04-19';
   keep.extras.postponedNoticeSent = true;
-  hydrateStateFromText(keep, 'нет', { postponedFromDate: '2027-04-19' });
+  hydrateClientTurn(keep, 'нет', { postponedFromDate: '2027-04-19' });
   assert.equal(keep.extras.postponedKeepFar, true);
   assert.equal(keep.activeScenario, 'postponed');
 
@@ -429,7 +448,7 @@ test('postponed step6: нет keeps far date, да exits to main', () => {
   earlier.routingMoveInDate = '20-05-2027';
   earlier.extras.postponedFromDate = '2027-04-19';
   earlier.extras.postponedNoticeSent = true;
-  hydrateStateFromText(earlier, 'да', { postponedFromDate: '2027-04-19' });
+  hydrateClientTurn(earlier, 'да', { postponedFromDate: '2027-04-19' });
   assert.equal(earlier.extras.postponedEarlierOk, true);
   assert.equal(earlier.activeScenario, null);
 });
@@ -440,6 +459,24 @@ test('unit parser ignores stay fractions and dotted dates', () => {
   assert.equal(extractUnitNumber('i want 66.3 next week'), '66.3');
   assert.equal(extractUnitNumber('unit 17'), '17');
   assert.equal(extractUnitNumber('Interested in unit 42.2'), '42.2');
+  assert.equal(extractUnitNumber('interested in the $8400 property'), null);
+});
+
+test('listing price is not looked up as a unit', async () => {
+  const state = createDialogState();
+  state.extras.portalId = 2;
+  state.transcript = ['User: interested in the listing that i commented on the $8400 property'];
+  const miss = await executeTool(state, 'get_apartment_by_unit_number', { unitNumber: '8400' }, { pendingAnswers: [] });
+  assert.equal(miss.error, 'unit_not_named');
+  assert.equal(state.unitNumber, null);
+  assert.equal(state.unitLookupStatus, null);
+});
+
+test('listing hint reads unit number or catalog link', () => {
+  assert.equal(textHasListingHint('Where is this?'), false);
+  assert.equal(textHasListingHint('unit 17'), true);
+  assert.equal(textHasListingHint('https://colife.hk/catalog'), true);
+  assert.equal(textHasListingHint('https://colife.ae/tproduct/1-2'), true);
 });
 
 test('tenant breakage is not a new rental lead', () => {
@@ -500,7 +537,7 @@ test('на 2 недели is short_term even with room request', () => {
   assert.equal(looksLikeShortTerm('ищу комнату на 2 недели, заезжаю послезавтра'), true);
   assert.equal(looksLikeRoomRequest('ищу комнату на 2 недели'), true);
   const state = createDialogState();
-  hydrateStateFromText(state, 'ищу комнату на 2 недели, заезжаю послезавтра', {
+  hydrateClientTurn(state, 'ищу комнату на 2 недели, заезжаю послезавтра', {
     postponedFromDate: '2027-04-18',
   });
   assert.equal(state.activeScenario, 'short_term');
@@ -511,21 +548,21 @@ test('на 2 недели is short_term even with room request', () => {
 
 test('short_term yes keeps room type and exits to sharing', () => {
   const state = createDialogState();
-  hydrateStateFromText(state, 'ищу комнату на 2 недели, заезжаю послезавтра', {
+  hydrateClientTurn(state, 'ищу комнату на 2 недели, заезжаю послезавтра', {
     postponedFromDate: '2027-04-18',
   });
   assert.equal(state.activeScenario, 'short_term');
   assert.equal(state.apartmentType, 'room');
   state.activeScenario = 'short_term';
   state.category = 'short_term';
-  hydrateStateFromText(state, 'да', { postponedFromDate: '2027-04-18' });
+  hydrateClientTurn(state, 'да', { postponedFromDate: '2027-04-18' });
   assert.equal(state.period, 1);
   assert.equal(state.apartmentType, 'room');
   assert.equal(state.activeScenario, 'sharing');
   assert.equal(state.category, 'sharing');
   assert.equal(state.extras.shortTermAccepted, true);
   assert.equal(state.extras.shortTermNoticeSent, true);
-  hydrateStateFromText(state, '17000', { postponedFromDate: '2027-04-18' });
+  hydrateClientTurn(state, '17000', { postponedFromDate: '2027-04-18' });
   assert.notEqual(state.activeScenario, 'short_term');
   assert.equal(state.budget, 17000);
 });
@@ -540,19 +577,19 @@ test('short_term accepts Yes I am and does not keep period 0.5', () => {
   assert.equal(looksLikeShortTermAccept('I can do 30 days'), true);
   assert.equal(looksLikeShortTermAccept('I can increase my budget'), false);
   const state = createDialogState();
-  hydrateStateFromText(state, 'Well, for now I am looking for 2 weeks, but if is good deal I can do it for few months', {
+  hydrateClientTurn(state, 'Well, for now I am looking for 2 weeks, but if is good deal I can do it for few months', {
     postponedFromDate: '2027-04-24',
   });
   assert.equal(state.activeScenario, 'short_term');
   assert.equal(state.period, 0.5);
-  hydrateStateFromText(state, 'Yes I am', { postponedFromDate: '2027-04-24' });
+  hydrateClientTurn(state, 'Yes I am', { postponedFromDate: '2027-04-24' });
   assert.equal(state.extras.shortTermAccepted, true);
   assert.equal(state.period, 1);
   assert.notEqual(state.activeScenario, 'short_term');
-  hydrateStateFromText(state, 'Up to 10,000 HKD would be great', { postponedFromDate: '2027-04-24' });
+  hydrateClientTurn(state, 'Up to 10,000 HKD would be great', { postponedFromDate: '2027-04-24' });
   assert.equal(state.period, 1);
   assert.notEqual(state.activeScenario, 'short_term');
-  hydrateStateFromText(state, 'Of course apartment will be better, but not sure if fits to my budget', {
+  hydrateClientTurn(state, 'Of course apartment will be better, but not sure if fits to my budget', {
     postponedFromDate: '2027-04-24',
   });
   assert.equal(state.extras.shortTermAccepted, true);
@@ -575,7 +612,7 @@ test('short_term restore accepts Yes after notice even if 2 weeks turn was not p
     'Bot: The minimum stay at Colife Hong Kong is 30 days. Are you open to staying 30 days or longer?',
     'User: Yes\nApartment and room too, give me both options',
   ];
-  hydrateStateFromTranscript(state);
+  hydrateClientTranscript(state);
   assert.equal(state.extras.shortTermNoticeSent, true);
   assert.equal(state.extras.shortTermAccepted, true);
   assert.equal(state.period, 1);
@@ -584,15 +621,15 @@ test('short_term restore accepts Yes after notice even if 2 weeks turn was not p
 
 test('short_term not re-routed after accept when transcript has weeks', () => {
   const state = createDialogState();
-  hydrateStateFromText(state, 'ищу комнату на 2 недели, заезжаю послезавтра', {
+  hydrateClientTurn(state, 'ищу комнату на 2 недели, заезжаю послезавтра', {
     postponedFromDate: '2027-04-18',
   });
-  hydrateStateFromText(state, 'да', { postponedFromDate: '2027-04-18' });
-  hydrateStateFromText(state, 'на месяц', { postponedFromDate: '2027-04-18' });
+  hydrateClientTurn(state, 'да', { postponedFromDate: '2027-04-18' });
+  hydrateClientTurn(state, 'на месяц', { postponedFromDate: '2027-04-18' });
   assert.equal(state.extras.shortTermAccepted, true);
   assert.notEqual(state.activeScenario, 'short_term');
-  hydrateStateFromText(state, 'комнату', { postponedFromDate: '2027-04-18' });
-  hydrateStateFromText(state, '17000', { postponedFromDate: '2027-04-18' });
+  hydrateClientTurn(state, 'комнату', { postponedFromDate: '2027-04-18' });
+  hydrateClientTurn(state, '17000', { postponedFromDate: '2027-04-18' });
   assert.notEqual(state.activeScenario, 'short_term');
   assert.equal(state.period, 1);
 });
@@ -601,7 +638,7 @@ test('room type still set when short_term already active', () => {
   const state = createDialogState();
   state.activeScenario = 'short_term';
   state.category = 'short_term';
-  hydrateStateFromText(state, 'ищу комнату на 2 недели, заезжаю послезавтра', {
+  hydrateClientTurn(state, 'ищу комнату на 2 недели, заезжаю послезавтра', {
     postponedFromDate: '2027-04-18',
   });
   assert.equal(state.apartmentType, 'room');
@@ -609,14 +646,14 @@ test('room type still set when short_term already active', () => {
 
 test('ищу квартиру sets whole-apartment type and skips room ask', () => {
   const state = createDialogState();
-  hydrateStateFromText(state, 'привет! ищу квартиру');
+  hydrateClientTurn(state, 'привет! ищу квартиру');
   assert.equal(state.apartmentType, 'apartment');
-  hydrateStateFromText(state, 'через 2 недели на 3 месяца', {
+  hydrateClientTurn(state, 'через 2 недели на 3 месяца', {
     postponedFromDate: '2027-04-01',
   });
   assert.equal(state.period, 3);
   assert.notEqual(state.activeScenario, 'postponed');
-  hydrateStateFromText(state, 'квартиру');
+  hydrateClientTurn(state, 'квартиру');
   assert.equal(state.apartmentType, 'apartment');
 });
 
@@ -640,7 +677,7 @@ test('HK single/ensuite/room routes to sharing catalog search', async () => {
   assert.equal(looksLikeRoomRequest('studio in Central'), false);
   const state = createDialogState();
   state.extras.botDbId = 0;
-  hydrateStateFromText(state, 'single room next week budget 12000', {
+  hydrateClientTurn(state, 'single room next week budget 12000', {
     postponedFromDate: '2027-04-18',
   });
   assert.equal(state.activeScenario, 'sharing');
@@ -699,13 +736,46 @@ test('prepareClientAnswer allows up to two qualify asks', () => {
 test('change area and more-options after empty search clear sticky area', () => {
   const state = createDialogState();
   state.area = ['Central'];
-  hydrateStateFromText(state, 'Change the area');
+  hydrateClientTurn(state, 'Change the area');
   assert.deepEqual(state.area, []);
 
   state.area = ['Central'];
   state.extras.lastSearchNotFound = true;
-  hydrateStateFromText(state, 'Can you send me more options for under $10000');
+  hydrateClientTurn(state, 'Can you send me more options for under $10000');
   assert.deepEqual(state.area, []);
+});
+
+test('usd budget converts to HKD and tools keep the converted amount', async () => {
+  const state = createDialogState();
+  state.extras.sandbox = true;
+  state.extras.currency = 'HKD';
+  state.extras.portalId = 2;
+  state.transcript = ['User: 1,000 usd it can be really small'];
+  state.routingMoveInDate = '15-01-2027';
+  state.savedMoveInDate = '15-01-2027';
+  state.period = 6;
+  state.apartmentType = 'room';
+  hydrateClientTurn(state, '1,000 usd it can be really small');
+  assert.equal(state.budget, 7800);
+  const runtime = { pendingAnswers: [], pendingHandoff: null };
+  await executeTool(
+    state,
+    'qualify_lead',
+    {
+      category: 'out_of_budget',
+      budget: 9200,
+      reason: 'Client budget is 1000 USD (~7800 HKD)',
+    },
+    runtime,
+  );
+  assert.equal(state.budget, 7800);
+  await executeTool(
+    state,
+    'search_apartments',
+    { price: 1000, period: 6, types: [10, 11], move_in_date: '15-01-2027' },
+    runtime,
+  );
+  assert.equal(state.budget, 7800);
 });
 
 test('sharing below catalog min routes to out_of_budget', () => {
@@ -730,7 +800,7 @@ test('sharing below catalog min routes to out_of_budget', () => {
   const state = createDialogState();
   state.extras.portalId = 2;
   applyClientMoveInDate(state, '2027-01-01');
-  hydrateStateFromText(state, 'I need a room beginning of January under 5000 HKD');
+  hydrateClientTurn(state, 'I need a room beginning of January under 5000 HKD');
   assert.equal(state.category, 'out_of_budget');
   assert.equal(state.activeScenario, 'out_of_budget');
 });
@@ -757,23 +827,23 @@ test('sharing with no in-budget rooms on the move-in date routes to out_of_budge
   const state = createDialogState();
   state.extras.portalId = 2;
   applyClientMoveInDate(state, '2027-01-20');
-  hydrateStateFromText(state, 'I need a room from 20 January under 10000 HKD');
+  hydrateClientTurn(state, 'I need a room from 20 January under 10000 HKD');
   assert.equal(state.category, 'out_of_budget');
   assert.equal(state.activeScenario, 'out_of_budget');
 });
 
 test('short_term accepts Yes I can and I can do 30 days', () => {
   const state = createDialogState();
-  hydrateStateFromText(state, 'looking for 2 weeks', { postponedFromDate: '2027-04-24' });
+  hydrateClientTurn(state, 'looking for 2 weeks', { postponedFromDate: '2027-04-24' });
   assert.equal(state.activeScenario, 'short_term');
-  hydrateStateFromText(state, 'Yes I can', { postponedFromDate: '2027-04-24' });
+  hydrateClientTurn(state, 'Yes I can', { postponedFromDate: '2027-04-24' });
   assert.equal(state.extras.shortTermAccepted, true);
   assert.equal(state.period, 1);
   assert.notEqual(state.activeScenario, 'short_term');
 
   const days = createDialogState();
-  hydrateStateFromText(days, 'looking for 2 weeks', { postponedFromDate: '2027-04-24' });
-  hydrateStateFromText(days, 'I can do 30 days', { postponedFromDate: '2027-04-24' });
+  hydrateClientTurn(days, 'looking for 2 weeks', { postponedFromDate: '2027-04-24' });
+  hydrateClientTurn(days, 'I can do 30 days', { postponedFromDate: '2027-04-24' });
   assert.equal(days.extras.shortTermAccepted, true);
   assert.equal(days.period, 1);
 });
@@ -782,9 +852,9 @@ test('apartment and room too does not collapse type to room', () => {
   assert.equal(looksLikeBothApartmentAndRoom('Apartment and room too, give me both options'), true);
   assert.equal(looksLikeRoomRequest('Apartment and room too, give me both options'), false);
   const state = createDialogState();
-  hydrateStateFromText(state, 'Of course apartment will be better, but not sure if fits to my budget');
+  hydrateClientTurn(state, 'Of course apartment will be better, but not sure if fits to my budget');
   assert.equal(state.apartmentType, 'apartment');
-  hydrateStateFromText(state, 'Yes\nApartment and room too, give me both options');
+  hydrateClientTurn(state, 'Yes\nApartment and room too, give me both options');
   assert.equal(state.extras.housingBoth, true);
   assert.equal(state.apartmentType, 'apartment');
   assert.notEqual(state.activeScenario, 'sharing');
@@ -795,7 +865,7 @@ test('saved move-in from turn meta survives an unparsed client phrase', async ()
   const state = createDialogState();
   applyPersistedQualifyFilters(state, { filters: { routingMoveInDate: '31-12-2026' } });
   state.transcript = ['User: around the holidays sometime'];
-  hydrateStateFromTranscript(state);
+  hydrateClientTranscript(state);
   assert.equal(state.routingMoveInDate, '31-12-2026');
   assert.equal(state.savedMoveInDate, '31-12-2026');
   assert.equal(qualifyFiltersFromState(state).routingMoveInDate, '31-12-2026');
@@ -812,8 +882,45 @@ test('postponed restore lifts notice flag after category already changed', () =>
     'Bot: Booking becomes available 2–3 weeks before move-in. Can you move in before 19 April 2027?',
     'User: да',
   ];
-  hydrateStateFromTranscript(state);
+  hydrateClientTranscript(state);
   assert.equal(state.extras.postponedNoticeSent, true);
   assert.equal(state.extras.postponedEarlierOk, true);
   assert.notEqual(state.activeScenario, 'postponed');
+});
+
+test('HK allowed scenarios skip urgent_move_in and route corporate', () => {
+  const hk = ['postponed', 'sharing', 'short_term', 'private_apartment', 'corporate_accommodation', 'out_of_budget', 'non_target'];
+  const urgent = createDialogState();
+  urgent.extras.allowedScenarios = hk;
+  applyClientMoveInDate(urgent, isoToday());
+  hydrateClientTurn(urgent, 'Need to move in today', { allowedScenarios: hk });
+  assert.notEqual(urgent.activeScenario, 'urgent_move_in');
+
+  assert.equal(looksLikeCorporateAccommodation('We need corporate housing for our staff'), true);
+  assert.equal(looksLikeCorporateAccommodation('I am looking for a room'), false);
+  const corp = createDialogState();
+  corp.extras.allowedScenarios = hk;
+  hydrateClientTurn(corp, 'We need corporate accommodation for 4 employees', { allowedScenarios: hk });
+  assert.equal(corp.activeScenario, 'corporate_accommodation');
+  assert.equal(corp.category, 'corporate_accommodation');
+});
+
+test('accepting the out-of-budget sharing ask switches to room search', () => {
+  const state = createDialogState();
+  state.activeScenario = 'out_of_budget';
+  state.category = 'out_of_budget';
+  state.apartmentType = '3_bedroom';
+  state.types = [3];
+  state.budget = 8000;
+  state.period = 3;
+  state.routingMoveInDate = '15-01-2027';
+  state.extras.oobSharingAsked = true;
+  hydrateClientTurn(state, 'yes', {
+    allowedScenarios: ['sharing', 'out_of_budget', 'private_apartment'],
+  });
+  assert.equal(state.extras.oobSharingAccepted, true);
+  assert.equal(state.activeScenario, 'sharing');
+  assert.equal(state.apartmentType, 'room');
+  assert.deepEqual(state.types, [10, 11]);
+  assert.equal(state.budget, 8000);
 });

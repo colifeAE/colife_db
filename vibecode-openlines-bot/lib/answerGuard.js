@@ -1,7 +1,7 @@
 import { wantsBookingHandoff, wantsOperator } from './reply.js';
-import { isCatalogUnitConfirmed, looksLikeShortTermNotice } from './scenarios.js';
+import { isCatalogUnitConfirmed, looksLikeShortTermNotice, namedUnitFromDialog } from './scenarios.js';
 import { emptySearchAnswerMatchesProbe, emptySearchHandoffDue, extractApartmentIdsFromUrl, upcomingClientMoveInDate } from './searchApartment.js';
-import { apartmentTypeFromRooms } from './types.js';
+import { apartmentTypeFromRooms, isSharingSearchIntent } from './types.js';
 
 const BOT_SELF_BOOK_RE =
   /(?:would you like me to|shall i|can i|let me|i('?ll| will| can)|we can)\s+(?:proceed with (?:the )?book|book(?:ing)?(?:\s+(?:it|this|for you))?|arrange (?:the )?(?:book|view)|handle (?:the )?book)|proceed with the booking for you|я\s+(?:могу\s+)?(?:оформ|провед|заброн)|оформить\s+бронь\s+за\s+вас|провести\s+бронирован/i;
@@ -27,7 +27,7 @@ const AREA_ASK_RE =
   /(?:what|which)\s+(?:area|district|neighbourhood|neighborhood)|preferred area|какой\s+район|в каком районе|какой район (?:вас )?интересу|where (?:do you|would you).{0,20}(?:live|stay|prefer)|which district/i;
 
 const GOODBYE_RE =
-  /хорошего дня|всего доброго|до свидания|спасибо за обращение|have a (great|nice|good) day|thank you for (reaching|contacting|your interest)|goodbye|all the best|приятного дня/i;
+  /хорошего дня|всего доброго|до свидания|спасибо за обращение|спасибо за интерес|have a (great|nice|good) day|thank you for (reaching|contacting|your interest)|goodbye|all the best|приятного дня|多謝你的興趣/i;
 
 const POSTPONED_NOTICE_RE =
   /бронирован\p{L}*\s+становится\s+доступн|booking becomes available|можете ли заехать раньше|can you move in before|максимум за\s*3-4\s*месяц|2–3\s*недел/iu;
@@ -37,6 +37,15 @@ const EMPTY_SEARCH_EXPLAIN_RE =
 
 const ROOM_PUSH_RE =
   /\bshared\s+apartment\b|\bsharing\b|\bsingle\s*room\b|\bensuite(?:\s+room)?\b|look(?:ing)? for a room|room in a (?:shared|coliving)|комнат[ауы]\s+в\s+(?:шеринг|sharing)|совместн\w*\s+квартир|подселен/i;
+
+const OVER_BUDGET_CAPTION_RE =
+  /i can offer .{0,48}above|могу предложить.{0,48}выше бюджет|可以提供稍高於預算/i;
+const OFFER_CAPTION_RE = {
+  budget: OVER_BUDGET_CAPTION_RE,
+  period: /i can offer .{0,64}(?:stay|month)|могу предложить.{0,64}срок|可以提供.{0,32}租期/i,
+  move_in: /i can offer .{0,64}(?:date|move-in)|могу предложить.{0,64}дат|可以提供.{0,32}入住/i,
+  type: /i can offer .{0,64}type|могу предложить.{0,64}тип|可以提供.{0,32}類型/i,
+};
 
 const REASK_PATTERNS = [
   {
@@ -112,6 +121,76 @@ export function oobApartmentLadderExhausted(state) {
 }
 
 /**
+ * True when an out-of-budget apartment ladder is done and sharing may be asked.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @returns {boolean}
+ */
+export function oobSharingAskDue(state) {
+  const oob = state?.activeScenario === 'out_of_budget' || state?.category === 'out_of_budget';
+  if (!oob) return false;
+  if (state.extras?.oobSharingAsked || state.extras?.oobSharingAccepted || state.extras?.oobSharingDeclined) {
+    return false;
+  }
+  if (!oobApartmentLadderExhausted(state)) return false;
+  const roomIntent = (state.types || []).some((t) => Number(t) === 10 || Number(t) === 11)
+    || isSharingSearchIntent(state);
+  if (roomIntent) return false;
+  const budget = Number(state.budget);
+  const min = Number(state.extras?.catalogMinPrice);
+  return budget > 0 && min > 0 && budget < min;
+}
+
+/**
+ * Client-facing sharing / coliving question after the apartment ladder.
+ *
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function looksLikeOobSharingAsk(text) {
+  return /coliving|co-living|sharing|shared apartment|room in a|single room|ensuite|коливинг|шеринг|комнат/i.test(
+    String(text || ''),
+  );
+}
+
+/**
+ * Safety text that asks about a coliving room after apartments are exhausted.
+ *
+ * @param {string} lang
+ * @returns {string}
+ */
+export function oobSharingAskSafetyText(lang) {
+  if (lang === 'ru') {
+    return 'Квартир и студий по этим параметрам нет. Рассмотрите комнату в коливинге?';
+  }
+  if (lang === 'yue') {
+    return '依家呢啲條件冇公寓或者開放式單位。可唔可以考慮共居房間？';
+  }
+  return 'No apartments or studios fit these filters. Would you consider a room in a coliving apartment?';
+}
+
+/**
+ * True when out-of-budget apartments are exhausted and the dialog should close.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @returns {boolean}
+ */
+export function oobCloseDue(state) {
+  const oob = state?.activeScenario === 'out_of_budget' || state?.category === 'out_of_budget';
+  if (!oob || !state.extras?.lastSearchNotFound) return false;
+  if (oobSharingAskDue(state)) return false;
+  if (
+    Boolean(state.extras?.oobSharingAsked)
+    && !state.extras?.oobSharingAccepted
+    && !state.extras?.oobSharingDeclined
+  ) {
+    return false;
+  }
+  if (state.extras?.oobSharingAccepted) return false;
+  return oobApartmentLadderExhausted(state) || emptySearchHandoffDue(state);
+}
+
+/**
  * Block early leave while out_of_budget ladder is incomplete.
  *
  * @param {import('./state.js').DialogState} state
@@ -135,7 +214,7 @@ export function oobLeaveGate(state) {
       blocked: true,
       error: 'oob_min_required',
       agentInstruction:
-        'Out of budget: call get_min_price, tell the client the catalog minimum and how much to raise the budget, then continue the ladder. Do not leave_chat yet.',
+        'Out of budget: call get_min_price, then search_apartments and offer the closest catalog options. Do not leave_chat yet.',
     };
   }
   if (!state.extras?.oobBudgetFlexSearched) {
@@ -144,7 +223,7 @@ export function oobLeaveGate(state) {
       blocked: true,
       error: 'oob_budget_flex_required',
       agentInstruction:
-        'Out of budget: search_apartments with a small budget plus (about +10%) and offer those options with links. Do not leave_chat or say there are no options yet.',
+        'Out of budget: search_apartments and offer the closest catalog options with links. Do not leave_chat or say there are no options yet.',
     };
   }
   if (!state.extras?.oobAreaDropped) {
@@ -166,9 +245,7 @@ export function oobLeaveGate(state) {
     };
   }
   const roomIntent = (state.types || []).some((t) => Number(t) === 10 || Number(t) === 11)
-    || state.activeScenario === 'sharing'
-    || state.category === 'sharing'
-    || state.apartmentType === 'room';
+    || isSharingSearchIntent(state);
   if (!roomIntent && !oobApartmentLadderExhausted(state)) {
     const next = nextOobTypeDown(state.types);
     const label = next == null ? 'studio' : apartmentTypeFromRooms(next) || String(next);
@@ -178,6 +255,28 @@ export function oobLeaveGate(state) {
       error: 'oob_ladder',
       agentInstruction:
         `Out of budget ladder incomplete. Offer the next lower type (${label}) after budget/date flex refusals, then search_apartments. Do not leave_chat or say you are transferring until studio (or room) step is done or the client asks for a human.`,
+    };
+  }
+  if (oobSharingAskDue(state)) {
+    return {
+      ok: false,
+      blocked: true,
+      error: 'oob_sharing_required',
+      agentInstruction:
+        'Apartment types are exhausted and budget is below the general catalog minimum. Say apartments/studios do not fit, then ask ONE question about a coliving room. Do not leave_chat yet.',
+    };
+  }
+  if (
+    Boolean(state.extras?.oobSharingAsked)
+    && !state.extras?.oobSharingAccepted
+    && !state.extras?.oobSharingDeclined
+  ) {
+    return {
+      ok: false,
+      blocked: true,
+      error: 'oob_sharing_wait',
+      agentInstruction:
+        'Wait for the client answer about a coliving room. Do not leave_chat yet.',
     };
   }
   return null;
@@ -433,6 +532,7 @@ export function unansweredQualifyFlexDue(state, userTurns, slotsBefore, slotsAft
   if (countMissingCoreQualify(state) <= 0 && (state?.apartmentType || (state?.types || []).length)) {
     return false;
   }
+  if (state?.extras?.qualifyRefused) return false;
   const botAsked = Boolean(state?.extras?.qualifyAsked)
     || (Array.isArray(state?.transcript) && state.transcript.some((line) => String(line).startsWith('Bot: ')));
   if (!botAsked) return false;
@@ -440,6 +540,46 @@ export function unansweredQualifyFlexDue(state, userTurns, slotsBefore, slotsAft
   const after = slotsAfter || {};
   const filled = ['move_in', 'period', 'budget', 'type'].some((key) => !before[key] && after[key]);
   return !filled;
+}
+
+/**
+ * Explicit refusal to name a still-missing qualify field.
+ *
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function looksLikeQualifyRefusal(text) {
+  const t = String(text || '').trim().replace(/[.!?…,;:]+$/u, '').trim();
+  if (!t) return false;
+  return (
+    /^(?:i\s+)?(?:don['’]?t|do not)\s+know$/iu.test(t)
+    || /^(?:i\s+)?(?:won['’]?t|will not|prefer not to|rather not)\s+(?:say|tell|share)$/iu.test(t)
+    || /^(?:not sure|no idea|skip(?:\s+this)?)$/iu.test(t)
+    || /^(?:не\s+знаю|не\s+скажу|не\s+буду\s+(?:говорить|называть)|без\s+понятия)$/iu.test(t)
+    || /^(?:不知道|唔知|唔想講)$/u.test(t)
+  );
+}
+
+/**
+ * After the bot asked, an explicit refusal must stop re-asks and budget-less flex search.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function qualifyRefusalDue(state, text) {
+  if (!looksLikeQualifyRefusal(text)) return false;
+  if ((state?.shownLinks || []).length) return false;
+  const scenario = String(state?.activeScenario || state?.category || '');
+  if (['non_target', 'short_term', 'postponed', 'ejari', 'corporate_accommodation'].includes(scenario)) {
+    return false;
+  }
+  if (state?.unitNumber || isCatalogUnitConfirmed(state)) return false;
+  const botAsked = Boolean(state?.extras?.qualifyAsked)
+    || (Array.isArray(state?.transcript) && state.transcript.some((line) => String(line).startsWith('Bot: ')));
+  if (!botAsked) return false;
+  const missingType = !(state?.apartmentType || (state?.types || []).length);
+  return countMissingCoreQualify(state) > 0 || missingType;
 }
 
 /**
@@ -518,11 +658,159 @@ function lastBotNotice(state) {
 }
 
 /**
+ * True when every returned search option is priced above the saved client budget.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {{ lastSearchApartments?: object[] }|null|undefined} runtime
+ * @returns {boolean}
+ */
+export function searchBatchAllAboveBudget(state, runtime) {
+  const budget = Number(state?.budget);
+  const rows = Array.isArray(runtime?.lastSearchApartments) ? runtime.lastSearchApartments : [];
+  if (!(budget > 0) || !rows.length) return false;
+  return rows.every((row) => {
+    const price = Number(row?.apartment?.priceForPeriod ?? row?.apartment?.price);
+    return Number.isFinite(price) && price > budget;
+  });
+}
+
+/**
+ * Client caption when the first batch is only options above the requested budget.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {number} count
+ * @returns {string}
+ */
+export function overBudgetOfferCaption(state, count) {
+  const many = Number(count) !== 1;
+  if (state?.language === 'ru') {
+    return many
+      ? 'Могу предложить варианты немного выше бюджета. Ниже цена и короткое описание. Как вам такие варианты?'
+      : 'Могу предложить варианты немного выше бюджета. Ниже цена и короткое описание. Как вам такой вариант?';
+  }
+  if (state?.language === 'yue') {
+    return many
+      ? '可以提供稍高於預算的選擇。以下是價錢和簡短介紹。這些選擇可以嗎？'
+      : '可以提供稍高於預算的選擇。以下是價錢和簡短介紹。這個選擇可以嗎？';
+  }
+  return many
+    ? 'I can offer options slightly above your budget. Below are the price and a short description. How do these options look to you?'
+    : 'I can offer an option slightly above your budget. Below are the price and a short description. How does this option look to you?';
+}
+
+/**
+ * Ensure the client reply opens with the over-budget offer caption.
+ *
+ * @param {string} text
+ * @param {import('./state.js').DialogState} state
+ * @param {{ lastSearchApartments?: object[], lastSearchCount?: number }|null|undefined} runtime
+ * @returns {string}
+ */
+export function ensureOverBudgetOfferCaption(text, state, runtime) {
+  return ensureCatalogOfferCaption(text, state, runtime);
+}
+
+/**
+ * Caption kind for a shown closest-offer batch.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {{ lastSearchApartments?: object[] }|null|undefined} runtime
+ * @returns {'period'|'move_in'|'type'|'budget'|null}
+ */
+export function catalogOfferCaptionKind(state, runtime) {
+  const shown = Number(runtime?.lastSearchCount) || (runtime?.lastSearchApartments || []).length;
+  if (!(shown > 0)) return null;
+  const offered = String(state?.extras?.emptySearchOffered?.kind || '');
+  if (offered === 'period' || offered === 'move_in' || offered === 'type' || offered === 'budget') {
+    return offered;
+  }
+  if (searchBatchAllAboveBudget(state, runtime)) return 'budget';
+  return null;
+}
+
+/**
+ * Client caption for closest stay/date/type/budget alternatives.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {'period'|'move_in'|'type'|'budget'} kind
+ * @param {number} count
+ * @returns {string}
+ */
+export function catalogOfferCaption(state, kind, count) {
+  if (kind === 'budget') return overBudgetOfferCaption(state, count);
+  const many = Number(count) !== 1;
+  const offered = state?.extras?.emptySearchOffered || {};
+  const stayBitRu = kind === 'type' && Number(offered.period) > 0 ? ` и сроком ${offered.period} мес.` : '';
+  const stayBitYue = kind === 'type' && Number(offered.period) > 0 ? `，租期${offered.period}個月` : '';
+  const stayBitEn = kind === 'type' && Number(offered.period) > 0 ? ` for a ${offered.period}-month stay` : '';
+  if (state?.language === 'ru') {
+    if (kind === 'period') {
+      return many
+        ? `Могу предложить варианты с другим сроком проживания${offered.period ? ` — ${offered.period} мес.` : ''}. Ниже срок, цена и короткое описание. Как вам такие варианты?`
+        : `Могу предложить вариант с другим сроком проживания${offered.period ? ` — ${offered.period} мес.` : ''}. Ниже срок, цена и короткое описание. Как вам такой вариант?`;
+    }
+    if (kind === 'move_in') {
+      return many
+        ? `Могу предложить варианты с другой датой заезда${offered.moveIn ? ` — ${offered.moveIn}` : ''}. Ниже дата, цена и короткое описание. Как вам такие варианты?`
+        : `Могу предложить вариант с другой датой заезда${offered.moveIn ? ` — ${offered.moveIn}` : ''}. Ниже дата, цена и короткое описание. Как вам такой вариант?`;
+    }
+    return many
+      ? `Могу предложить варианты другого типа${stayBitRu}. Ниже тип, цена и короткое описание. Как вам такие варианты?`
+      : `Могу предложить вариант другого типа${stayBitRu}. Ниже тип, цена и короткое описание. Как вам такой вариант?`;
+  }
+  if (state?.language === 'yue') {
+    if (kind === 'period') {
+      return many
+        ? `可以提供其他租期的選擇${offered.period ? `（${offered.period}個月）` : ''}。以下是租期、價錢和簡短介紹。這些選擇可以嗎？`
+        : `可以提供其他租期的選擇${offered.period ? `（${offered.period}個月）` : ''}。以下是租期、價錢和簡短介紹。這個選擇可以嗎？`;
+    }
+    if (kind === 'move_in') {
+      return many
+        ? `可以提供其他入住日期的選擇${offered.moveIn ? `（${offered.moveIn}）` : ''}。以下是日期、價錢和簡短介紹。這些選擇可以嗎？`
+        : `可以提供其他入住日期的選擇${offered.moveIn ? `（${offered.moveIn}）` : ''}。以下是日期、價錢和簡短介紹。這個選擇可以嗎？`;
+    }
+    return many
+      ? `可以提供其他類型的選擇${stayBitYue}。以下是類型、價錢和簡短介紹。這些選擇可以嗎？`
+      : `可以提供其他類型的選擇${stayBitYue}。以下是類型、價錢和簡短介紹。這個選擇可以嗎？`;
+  }
+  if (kind === 'period') {
+    return many
+      ? `I can offer options with a different stay length${offered.period ? ` — ${offered.period} months` : ''}. Below are the stay, price and a short description. How do these options look to you?`
+      : `I can offer an option with a different stay length${offered.period ? ` — ${offered.period} months` : ''}. Below are the stay, price and a short description. How does this option look to you?`;
+  }
+  if (kind === 'move_in') {
+    return many
+      ? `I can offer options with a different move-in date${offered.moveIn ? ` — ${offered.moveIn}` : ''}. Below are the date, price and a short description. How do these options look to you?`
+      : `I can offer an option with a different move-in date${offered.moveIn ? ` — ${offered.moveIn}` : ''}. Below are the date, price and a short description. How does this option look to you?`;
+  }
+  return many
+    ? `I can offer options of another type${stayBitEn}. Below are the type, price and a short description. How do these options look to you?`
+    : `I can offer an option of another type${stayBitEn}. Below are the type, price and a short description. How does this option look to you?`;
+}
+
+/**
+ * Ensure the client reply opens with the closest-offer caption.
+ *
+ * @param {string} text
+ * @param {import('./state.js').DialogState} state
+ * @param {{ lastSearchApartments?: object[], lastSearchCount?: number }|null|undefined} runtime
+ * @returns {string}
+ */
+export function ensureCatalogOfferCaption(text, state, runtime) {
+  const body = String(text || '').trim();
+  const kind = catalogOfferCaptionKind(state, runtime);
+  if (!kind) return body;
+  if (OFFER_CAPTION_RE[kind]?.test(body)) return body;
+  const count = Number(runtime?.lastSearchCount) || (runtime?.lastSearchApartments || []).length;
+  return `${catalogOfferCaption(state, kind, count)}\n${body}`.trim();
+}
+
+/**
  * Harden client-facing make_answer.
  *
  * @param {import('./state.js').DialogState} state
  * @param {string} text
- * @param {{ searchedThisTurn?: boolean, lastSearchCount?: number }|null|undefined} runtime
+ * @param {{ searchedThisTurn?: boolean, lastSearchCount?: number, lastSearchApartments?: object[], emptySearchLadderDone?: boolean, lastSearchResult?: { apartments?: object[] } }|null|undefined} runtime
  * @returns {{ ok: true, text: string }|{ ok: false, blocked: true, error: string, agentInstruction: string }}
  */
 export function guardMakeAnswer(state, text, runtime = null) {
@@ -570,6 +858,21 @@ export function guardMakeAnswer(state, text, runtime = null) {
     };
   }
 
+  t = ensureCatalogOfferCaption(t, state, runtime);
+
+  if (
+    /already booked|is (?:already )?booked|unit .{0,40}(?:booked|unavailable)|забронирован|юнит .{0,40}недоступ/i.test(t)
+    && (state.unitLookupStatus !== 'not_found' || !namedUnitFromDialog(state))
+  ) {
+    return {
+      ok: false,
+      blocked: true,
+      error: 'invented_unit_status',
+      agentInstruction:
+        'Do not say a property is booked unless the client named a unit or catalog link and lookup returned not_found. A listing price is not a unit. Ask for the unit number, listing name, or catalog link.',
+    };
+  }
+
   if (
     looksLikeShortTermNotice(t)
     && (
@@ -597,7 +900,7 @@ export function guardMakeAnswer(state, text, runtime = null) {
       blocked: true,
       error: 'postponed_notice_repeat',
       agentInstruction:
-        'postponed notice already sent. Do NOT repeat skill:client_notices#postponed. Follow scenario step 6: if client refuses earlier move-in («нет») — warm goodbye + leave_chat / terminal A (handoff). If client accepts earlier date — exit to Main. If asks price only — say prices cannot be predicted yet (no goodbye).',
+        'postponed notice already sent. Do NOT repeat skill:client_notices#postponed. Follow scenario step 6: if client refuses earlier move-in («нет») — skill:client_notices#postponed_goodbye + leave_chat / terminal A (handoff). If client accepts earlier date — exit to Main. If asks price only — say prices cannot be predicted yet (no goodbye). If client insists on early booking and also asks price — explain booking first, then price (no goodbye).',
     };
   }
 
@@ -610,7 +913,7 @@ export function guardMakeAnswer(state, text, runtime = null) {
         blocked: true,
         error: 'tenant_no_qualify',
         agentInstruction:
-          'This is a current tenant / maintenance case (non_target). Do not ask for move-in, budget, or stay length. Acknowledge the issue and leave_chat / connect a specialist.',
+          'This is a current tenant / maintenance case (non_target). Do not ask for move-in, budget, or stay length. Send skill:client_notices#tenant and leave_chat.',
       };
     }
   }
@@ -675,14 +978,21 @@ export function guardMakeAnswer(state, text, runtime = null) {
   }
 
   const oob = state.activeScenario === 'out_of_budget' || state.category === 'out_of_budget';
-  const sharingFlex = state.activeScenario === 'sharing'
-    || state.category === 'sharing'
-    || state.apartmentType === 'room';
+  const sharingFlex = isSharingSearchIntent(state);
   let oobGapMentioned = false;
   const probeOverridesOobGap = Boolean(state.extras?.lastSearchNotFound)
     && Boolean(state.extras?.emptySearchProbe)
     && state.extras.emptySearchProbe.kind !== 'budget';
-  if (oob && state.extras?.oobMinQuoted && !state.extras?.oobGapTold && !sharingFlex && !probeOverridesOobGap) {
+  const offersClosest = Number(runtime?.lastSearchCount) > 0
+    || (Array.isArray(state.shownLinks) && state.shownLinks.length > 0);
+  if (
+    oob
+    && state.extras?.oobMinQuoted
+    && !state.extras?.oobGapTold
+    && !sharingFlex
+    && !probeOverridesOobGap
+    && !offersClosest
+  ) {
     const min = Number(state.extras?.lastMinPrice);
     const budget = Number(state.budget);
     if (Number.isFinite(min) && Number.isFinite(budget) && budget > 0 && min > budget) {
@@ -695,7 +1005,7 @@ export function guardMakeAnswer(state, text, runtime = null) {
           blocked: true,
           error: 'oob_gap_required',
           agentInstruction:
-            `Out of budget: tell the catalog minimum ${min} and that the client needs +${gap} on the budget (or flex date/type). Include the numbers in make_answer.`,
+            `Out of budget: search_apartments and list the closest catalog options with prices. Do not ask the client to raise the budget before they see options. Catalog minimum is ${min} (+${gap}).`,
         };
       }
     }
@@ -705,13 +1015,14 @@ export function guardMakeAnswer(state, text, runtime = null) {
     state.apartmentType === 'apartment'
     && !state.extras?.housingBoth
     && ROOM_PUSH_RE.test(t)
+    && !oobSharingAskDue(state)
   ) {
     return {
       ok: false,
       blocked: true,
       error: 'apartment_only_no_room',
       agentInstruction:
-        'Client asked for a whole apartment (not a room). Do not suggest sharing/room. After empty search: state that no apartment matched the filters, then ONE flex among area / move-in / apartment type (studio–3BR) / budget — keep apartment, not room.',
+        'Client asked for a whole apartment (not a room). Do not suggest sharing/room. After empty search: if catalog already returned closest apartment options, list them and say how stay/date/type/price differs. Keep apartment, not room.',
     };
   }
 
@@ -732,6 +1043,7 @@ export function guardMakeAnswer(state, text, runtime = null) {
   }
   if (
     emptySearchHandoffDue(state)
+    && !oobSharingAskDue(state)
     && /[?？]/.test(t)
     && /(budget|бюджет|type|тип|move-?in|заезд|stay|срок|area|район|raise|увелич|change|смен)/i.test(t)
     && !/(specialist|operator|manager|специалист|оператор|менеджер|connect)/i.test(t)
@@ -746,9 +1058,24 @@ export function guardMakeAnswer(state, text, runtime = null) {
   }
   if (
     state.extras?.lastSearchNotFound
+    && runtime?.searchedThisTurn
+    && runtime.emptySearchLadderDone === false
+    && !(runtime.lastSearchResult?.apartments || []).length
+  ) {
+    return {
+      ok: false,
+      blocked: true,
+      error: 'empty_search_ladder_required',
+      agentInstruction:
+        'Search returned no options and flexible catalog search is not finished. Call search_apartments again. Do not make_answer yet.',
+    };
+  }
+  if (
+    state.extras?.lastSearchNotFound
     && (runtime?.searchedThisTurn || state.extras?.lastSearchNotFound)
     && /[?？]/.test(t)
     && !emptyExplained
+    && !(oobSharingAskDue(state) && looksLikeOobSharingAsk(t))
   ) {
     return {
       ok: false,
@@ -764,15 +1091,18 @@ export function guardMakeAnswer(state, text, runtime = null) {
     && (runtime?.searchedThisTurn || state.extras?.lastSearchNotFound)
     && state.extras?.emptySearchProbe
     && !emptySearchAnswerMatchesProbe(t, state.extras.emptySearchProbe)
+    && !(oobSharingAskDue(state) && looksLikeOobSharingAsk(t))
   ) {
     const probe = state.extras.emptySearchProbe;
     return {
       ok: false,
       blocked: true,
       error: 'empty_search_probe_required',
-      agentInstruction: probe?.kind
-        ? 'Ask only the catalog-proven flex from the last search_apartments result. Do not propose a change that search did not already confirm.'
-        : 'No catalog change opens options. Say once that nothing fits and hand off. Do not ask another flex.',
+      agentInstruction: oobSharingAskDue(state)
+        ? 'Apartment types are exhausted and budget is below the general catalog minimum. Say apartments/studios do not fit, then ask ONE question about a coliving room. Do not hand off yet.'
+        : (probe?.kind
+          ? 'Ask only the catalog-proven flex from the last search_apartments result. Do not propose a change that search did not already confirm.'
+          : 'No catalog change opens options. Say once that nothing fits and hand off. Do not ask another flex.'),
     };
   }
 
@@ -781,16 +1111,24 @@ export function guardMakeAnswer(state, text, runtime = null) {
     const shortTermPeriodAsk = reask === 'period' && state.activeScenario === 'short_term';
     const flexAfterEmpty = Boolean(state.extras?.lastSearchNotFound)
       && ['budget', 'move_in', 'period', 'type'].includes(reask)
-      && /increase|raise|higher|adjust|увелич|поднят|выше|гибк|flex|different|another|later|earlier|other|change|смен|измен|друг(ой|ая|ое|ие)|позднее|раньше|move in by|заехать к|заезд до/i.test(
+      && /increase|raise|higher|adjust|увелич|поднят|выше|гибк|flex|different|another|later|earlier|other|change|смен|измен|друг(ой|ая|ое|ие)|позднее|раньше|move in by|заехать к|заезд до|that (?:date|stay|type)|такой срок|эта дата|этот тип/i.test(
         t,
       );
-    if (!shortTermPeriodAsk && !flexAfterEmpty) {
+    const offeredKind = String(state.extras?.emptySearchOffered?.kind || '');
+    const flexAfterOffer = Boolean(offeredKind)
+      && (
+        (reask === 'period' && offeredKind === 'period')
+        || (reask === 'move_in' && offeredKind === 'move_in')
+        || (reask === 'type' && offeredKind === 'type')
+        || (reask === 'budget' && offeredKind === 'budget')
+      );
+    if (!shortTermPeriodAsk && !flexAfterEmpty && !flexAfterOffer) {
       return {
         ok: false,
         blocked: true,
         error: 'reask_known_field',
         agentInstruction:
-          `Do not ask for ${reask} — it is already set in Dialog state. Proceed with search/quote or ask only a missing field.`,
+          `Do not ask for ${reask} — it is already set in Dialog state. Keep answering the client's question. Proceed with search/quote or ask remaining missing fields, maximum two questions.`,
       };
     }
   }
@@ -818,6 +1156,66 @@ export function guardMakeAnswer(state, text, runtime = null) {
         error: 'move_in_required',
         agentInstruction:
           'Move-in is still missing. Ask the exact move-in day before stay length, type, budget, or catalog. A vague month without a day is not a date.',
+      };
+    }
+  }
+
+  if (
+    nextMissingQualifyNoticeKey(state) === 'ask_period'
+    && !state.extras?.tenantIssue
+    && !state.extras?.housingBreakageHint
+    && state.category !== 'non_target'
+    && state.activeScenario !== 'non_target'
+    && state.activeScenario !== 'short_term'
+    && !state.extras?.qualifyFlexOffer
+    && !looksLikeShortTermNotice(t)
+    && !POSTPONED_NOTICE_RE.test(t)
+    && !GOODBYE_RE.test(t)
+  ) {
+    const periodAskRe = REASK_PATTERNS.find((row) => row.field === 'period')?.re;
+    const asksPeriod = Boolean(periodAskRe?.test(t))
+      || /for how long|how long|на какой срок|срок аренд/i.test(t);
+    const handoffNotice = /передаю вас|connect(?:ing)? you (?:to|with)|специалист|менеджер|operator|specialist|manager/i.test(t);
+    if (!asksPeriod && !handoffNotice) {
+      return {
+        ok: false,
+        blocked: true,
+        error: 'period_required',
+        agentInstruction:
+          'Stay length is still missing. Ask how long they plan to stay before type, budget, or catalog.',
+      };
+    }
+  }
+
+  const hasType = Boolean(state.apartmentType)
+    || (Array.isArray(state.types) && state.types.length > 0)
+    || isCatalogUnitConfirmed(state);
+  if (
+    !hasType
+    && nextMissingQualifyNoticeKey(state) !== 'ask_move_in'
+    && !state.extras?.tenantIssue
+    && !state.extras?.housingBreakageHint
+    && state.category !== 'non_target'
+    && state.activeScenario !== 'non_target'
+    && state.activeScenario !== 'short_term'
+    && !state.extras?.qualifyFlexOffer
+    && !looksLikeShortTermNotice(t)
+    && !POSTPONED_NOTICE_RE.test(t)
+    && !GOODBYE_RE.test(t)
+  ) {
+    const typeAskRe = REASK_PATTERNS.find((row) => row.field === 'type')?.re;
+    const budgetAskRe = REASK_PATTERNS.find((row) => row.field === 'budget')?.re;
+    const asksType = Boolean(typeAskRe?.test(t))
+      || /type of (?:accommodation|housing)|housing type|тип жиль/i.test(t);
+    const asksBudget = Boolean(budgetAskRe?.test(t))
+      || /monthly budget|what is your budget|какой.{0,20}бюджет/i.test(t);
+    if (asksBudget && !asksType) {
+      return {
+        ok: false,
+        blocked: true,
+        error: 'type_required',
+        agentInstruction:
+          'Housing type is still missing. Ask the type before budget or catalog.',
       };
     }
   }
