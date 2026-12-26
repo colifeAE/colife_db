@@ -271,12 +271,17 @@ export function isConnectorOlUser(user) {
 }
 
 /**
- * @param {unknown} value
- * @returns {boolean}
+ * File or video ids from an event message.
+ *
+ * @param {object|null|undefined} message
+ * @returns {string[]}
  */
-function hasFileIds(value) {
-  if (Array.isArray(value)) return value.some((id) => id != null && String(id).trim() !== '');
-  return value != null && String(value).trim() !== '';
+export function messageFileIds(message) {
+  const params = message?.params;
+  if (!params || Array.isArray(params) || typeof params !== 'object') return [];
+  const raw = [...(Array.isArray(params.FILE_ID) ? params.FILE_ID : [params.FILE_ID]),
+    ...(Array.isArray(params.fileId) ? params.fileId : [params.fileId])];
+  return [...new Set(raw.map((id) => String(id ?? '').trim()).filter(Boolean))];
 }
 
 /**
@@ -286,9 +291,7 @@ function hasFileIds(value) {
  * @returns {boolean}
  */
 export function messageHasFileOrVideo(message) {
-  const params = message?.params;
-  if (!params || Array.isArray(params) || typeof params !== 'object') return false;
-  return hasFileIds(params.FILE_ID) || hasFileIds(params.fileId);
+  return messageFileIds(message).length > 0;
 }
 
 /**

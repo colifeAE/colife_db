@@ -23,6 +23,22 @@ const activate = (id) => {
 
     router.post(`/ol-bot/templates/${id}/activate`, { scope: props.scope });
 };
+
+/**
+ * Previous version id of the same history list.
+ *
+ * @param {number|string} id
+ * @returns {number|null}
+ */
+const previousId = (id) => {
+    const ids = props.items.map((item) => Number(item.id)).sort((left, right) => right - left);
+    const index = ids.indexOf(Number(id));
+    if (index < 0 || index === ids.length - 1) {
+        return null;
+    }
+
+    return ids[index + 1];
+};
 </script>
 
 <template>
@@ -48,14 +64,23 @@ const activate = (id) => {
                         <td class="px-2 py-2">{{ item.is_active ? t('yes') : '' }}</td>
                         <td class="px-2 py-2 text-ink-muted">{{ formatDateTime(item.created_at) }}</td>
                         <td class="px-2 py-2 text-right">
-                            <button
-                                v-if="canEdit && !item.is_active"
-                                type="button"
-                                class="ui-btn ui-btn-secondary"
-                                @click="activate(item.id)"
-                            >
-                                {{ t('activate') }}
-                            </button>
+                            <div class="flex justify-end gap-2">
+                                <Link
+                                    v-if="previousId(item.id)"
+                                    :href="`/ol-bot/templates/versions/${item.id}?compare=${previousId(item.id)}`"
+                                    class="ui-btn ui-btn-secondary"
+                                >
+                                    {{ t('compare') }}
+                                </Link>
+                                <button
+                                    v-if="canEdit && !item.is_active"
+                                    type="button"
+                                    class="ui-btn ui-btn-secondary"
+                                    @click="activate(item.id)"
+                                >
+                                    {{ t('activate') }}
+                                </button>
+                            </div>
                         </td>
                     </tr>
                 </tbody>

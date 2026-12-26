@@ -159,18 +159,10 @@ test('ambiguous slash dates stay empty and unambiguous slash dates keep the real
   assert.equal(resolveSlashMoveInDate('12/20/2027')?.date, '20-12-2027');
 });
 
-test('on my way does not become today', () => {
-  assert.equal(finalizeClientMoveInExtract('on my way to Hong Kong', '23-12-2026').moveInDate, null);
-});
-
-test('bare month and in February stay the 1st', () => {
-  const now = new Date();
-  const febYear = now.getMonth() > 1 || (now.getMonth() === 1 && now.getDate() > 1)
-    ? now.getFullYear() + 1
-    : now.getFullYear();
-  const janYear = now.getMonth() === 0 && now.getDate() === 1 ? now.getFullYear() : now.getFullYear() + (now.getMonth() === 0 ? 0 : 1);
-  assert.equal(finalizeClientMoveInExtract('in February', null).moveInDate, `01-02-${febYear}`);
-  assert.equal(finalizeClientMoveInExtract('beginning of January', null).moveInDate, `01-01-${janYear}`);
+test('finalize keeps the model calendar date', () => {
+  assert.equal(finalizeClientMoveInExtract('on my way to Hong Kong', null).moveInDate, null);
+  assert.equal(finalizeClientMoveInExtract('around 15 April', '15-04-2027').moveInDate, '15-04-2027');
+  assert.equal(finalizeClientMoveInExtract('in February', '01-02-2027').moveInDate, '01-02-2027');
   assert.equal(finalizeClientMoveInExtract('Till the end of December? 20% discount', null).moveInDate, null);
 });
 

@@ -19,9 +19,10 @@ import {
   resolveMoveInDateInput,
   searchApartments,
   searchQualifyFlexOffers,
+  oobRejectLadderDue,
+  nextOobRejectLadderSteps,
   catalogAvailableFromDate,
   catalogSearchLimit,
-  wantsAllCatalogOptions,
   catalogMoveInMissKind,
   unitFitsMoveIn,
   probeEmptySearchFlex,
@@ -128,6 +129,17 @@ test('unknown stay filters by headline price, not cheapest long-stay band', () =
   assert.match(over.apartments?.[0]?.apartment?.comment || '', /higher|budget/i);
   const hit = searchApartments({ price: 10000, period: 12, exclude_ids: [] }, [room]);
   assert.equal(hit.apartments?.[0]?.apartment?.apartmentId, 90);
+  const couple = searchApartments({ price: 12000, guests: 2, exclude_ids: [] }, [room]);
+  assert.equal(couple.error, 'not_found');
+  const coupleSingle = {
+    ...room,
+    apartmentId: 91,
+    uid: '91',
+    price: 14500,
+    priceVariants: [{ period: '1-3 months', price: '14500' }],
+  };
+  const coupleFit = searchApartments({ price: 16000, guests: 2, exclude_ids: [] }, [coupleSingle]);
+  assert.equal(coupleFit.apartments?.[0]?.apartment?.apartmentId, 91);
 });
 
 test('search returns at most 3 matches even when more units fit', () => {
@@ -152,14 +164,10 @@ test('search returns at most 3 matches even when more units fit', () => {
 });
 
 test('catalogSearchLimit is 3 by default and 5 when client asks for all', () => {
-  assert.equal(wantsAllCatalogOptions('seeing all the listings under $10000'), true);
-  assert.equal(wantsAllCatalogOptions('покажи все варианты'), true);
-  assert.equal(wantsAllCatalogOptions('Any other options?'), false);
-  assert.equal(catalogSearchLimit(['User: studio in JVC'], 'studio in JVC'), 3);
-  assert.equal(
-    catalogSearchLimit(['User: seeing all the listings under $10000'], 'Beginning of January'),
-    5,
-  );
+  const state = createDialogState();
+  assert.equal(catalogSearchLimit(state), 3);
+  state.extras.clientAskedAllOptions = true;
+  assert.equal(catalogSearchLimit(state), 5);
 });
 
 test('searchApartments returns up to 3 and supports exclude_ids', () => {
@@ -202,6 +210,10 @@ test('extractApartmentIdsFromUrl handles HK and AE tproduct links', async () => 
     '[url=https://colife.hk/tproduct/584019147253-single-room-mei-sun-lau-hku]https://colife.hk/tproduct/584019147253-single-room-mei-sun-lau-hku[/url]',
   );
   assert.ok(mergeSearchExcludeIds(state).includes(584019147253));
+  assert.equal(
+    state.shownLinks.some((link) => String(link).includes('[/url')),
+    false,
+  );
 });
 
 test('searchApartments skips test listings', () => {
@@ -388,10 +400,14 @@ test('priceFlex is +10% and fractional period uses nearest months', () => {
   assert.equal(getPriceToCheck(ladder, 3.5), 9000);
 });
 
-test('qualify stall helpers detect image and foreign link dumps', () => {
-  assert.equal(looksLikeImageMention('I sent a photo of the room'), true);
-  assert.equal(looksLikeImageMention('can you send a picture of the room'), false);
-  assert.equal(looksLikeImageMention('budget 20k'), false);
+test('qualify stall helpers detect image and foreign link dumps', async () => {
+  const { applyClientIntent } = await import('../lib/clientIntent.js');
+  const photo = createDialogState();
+  applyClientIntent(photo, { image_mention: true });
+  assert.equal(looksLikeImageMention(photo), true);
+  const askPhoto = createDialogState();
+  applyClientIntent(askPhoto, { image_mention: false });
+  assert.equal(looksLikeImageMention(askPhoto), false);
   assert.equal(
     looksLikeNonCatalogLinkDump('https://www.instagram.com/p/abc123/'),
     true,
@@ -447,9 +463,9 @@ test('stay range uses the start date as move-in', () => {
   assert.equal(extractDaysToCheckin(range), expectedDaysUntil(26, 12));
   assert.equal(extractDaysToCheckin('from 26th of Dec to Jan 4th'), expectedDaysUntil(26, 12));
   assert.equal(extractDaysToCheckin('from Dec 26th to Jan 4th'), expectedDaysUntil(26, 12));
-  assert.equal(extractPeriodFromDateRange(range), undefined);
+  assert.ok(extractPeriodFromDateRange(range) > 0 && extractPeriodFromDateRange(range) < 1);
   assert.equal(extractSearchArgs(range).days_to_checkin, expectedDaysUntil(26, 12));
-  assert.equal(extractSearchArgs(range).period, undefined);
+  assert.equal(extractSearchArgs(range).period, extractPeriodFromDateRange(range));
   assert.equal(extractPeriodFromDateRange('from 26th of December to 26th of January'), 1);
 });
 
@@ -951,6 +967,7 @@ test('get_min_price on a move-in date uses the same fit window as search', () =>
     },
   ], 2);
   assert.equal(getMinPrice([10], 2, null, moveInDateFromDays(10)).min_price, 9920);
+  assert.equal(getMinPrice([10], 2, null, moveInDateFromDays(10), 2).error, 'not_found');
 });
 
 test('empty-search probe asks stay only when a longer stay opens options', () => {
@@ -1070,6 +1087,156 @@ test('first search offers the closest option above budget', () => {
   assert.equal(hit.apartments?.[0]?.apartment?.apartmentId, 41);
   assert.equal(hit.apartments?.[0]?.apartment?.price, 12000);
   assert.match(hit.apartments?.[0]?.apartment?.comment || '', /higher|budget/i);
+});
+
+test('apartment search with no in-budget apartment offers dearer apartments and in-budget rooms', () => {
+  const catalog = [
+    {
+      uid: '51',
+      apartmentId: 51,
+      title: '2BR Apartment, Mei Sun Lau, HKU',
+      link: 'https://colife.hk/tproduct/51',
+      area: 'HKU',
+      type: '2BR Apartment',
+      rentType: 'R2R',
+      category: 'A',
+      price: 22400,
+      priceVariants: [{ period: '12 months', price: '20400' }],
+      availableFrom: 'December',
+    },
+    {
+      uid: '52',
+      apartmentId: 52,
+      title: 'Single Room, Bowrington building, Wan Chai',
+      link: 'https://colife.hk/tproduct/52',
+      area: 'Wan Chai',
+      type: 'Single room',
+      rentType: 'R2R',
+      category: 'A',
+      price: 10400,
+      priceVariants: [{ period: '12 months', price: '10400' }],
+      availableFrom: 'December',
+    },
+    {
+      uid: '53',
+      apartmentId: 53,
+      title: '3BR Apartment, Grand Fortune Mansion, Kennedy Town',
+      link: 'https://colife.hk/tproduct/53',
+      area: 'Kennedy Town',
+      type: '3BR Apartment',
+      rentType: 'R2R',
+      category: 'A',
+      price: 34800,
+      priceVariants: [{ period: '12 months', price: '31800' }],
+      availableFrom: 'December',
+    },
+  ];
+  const namedEmpty = searchApartments({
+    area: ['Central'],
+    types: [0, 1, 2, 3],
+    price: 13000,
+    period: 12,
+    exclude_ids: [],
+  }, catalog);
+  assert.equal(namedEmpty.error, 'not_found');
+  const hit = searchApartments({
+    types: [0, 1, 2, 3],
+    price: 13000,
+    period: 12,
+    exclude_ids: [],
+  }, catalog);
+  const types = (hit.apartments || []).map((row) => row.apartment.type);
+  const prices = (hit.apartments || []).map((row) => Number(row.apartment.priceForPeriod ?? row.apartment.price));
+  assert.ok(types.some((type) => /apartment/i.test(type)));
+  assert.ok(types.some((type) => /single room/i.test(type)));
+  assert.ok(prices.some((price) => price > 13000));
+  assert.ok(prices.some((price) => price <= 13000));
+  assert.ok((hit.apartments || []).every((row) => String(row.apartment.link || '').includes('/tproduct/')));
+});
+
+test('couple occupancy floor keeps cheap rooms out of the mixed apartment offer', () => {
+  const catalog = [
+    {
+      uid: '61',
+      apartmentId: 61,
+      title: '2BR Apartment, Mei Sun Lau, HKU',
+      link: 'https://colife.hk/tproduct/61',
+      area: 'HKU',
+      type: '2BR Apartment',
+      rentType: 'R2R',
+      category: 'A',
+      price: 22400,
+      priceVariants: [{ period: '12 months', price: '20400' }],
+      availableFrom: 'December',
+    },
+    {
+      uid: '62',
+      apartmentId: 62,
+      title: 'Single Room, Bowrington building, Wan Chai',
+      link: 'https://colife.hk/tproduct/62',
+      area: 'Wan Chai',
+      type: 'Single room',
+      rentType: 'R2R',
+      category: 'A',
+      price: 10400,
+      priceVariants: [{ period: '12 months', price: '10400' }],
+      availableFrom: 'December',
+    },
+  ];
+  const hit = searchApartments({
+    types: [0, 1, 2, 3],
+    price: 13000,
+    period: 12,
+    guests: 2,
+    occupancyCurrency: 'HKD',
+    exclude_ids: [],
+  }, catalog);
+  assert.equal((hit.apartments || []).some((row) => /single room/i.test(row.apartment.type)), false);
+  assert.ok((hit.apartments || []).some((row) => Number(row.apartment.priceForPeriod ?? row.apartment.price) > 13000));
+});
+
+test('OOB reject ladder walks stay and type instead of the next same-type pack', () => {
+  const state = createDialogState();
+  state.activeScenario = 'out_of_budget';
+  state.category = 'out_of_budget';
+  state.budget = 8000;
+  state.period = 6;
+  state.types = [10];
+  state.shownLinks = ['https://colife.hk/tproduct/1'];
+  state.extras.offerFeedbackDone = true;
+  state.extras.lastOfferRejected = true;
+  assert.equal(oobRejectLadderDue(state), true);
+  state.extras.clientIntent = { moreOptions: true };
+  assert.equal(oobRejectLadderDue(state), false);
+  state.extras.clientIntent = {};
+  const catalog = [
+    {
+      uid: '1',
+      apartmentId: 1,
+      title: 'Single Room 1',
+      link: 'https://colife.hk/tproduct/1',
+      area: 'Sai Ying Pun',
+      type: 'Single room',
+      rentType: 'R2R',
+      category: 'A',
+      price: 12500,
+      priceVariants: [
+        { period: '6 months', price: '12500' },
+        { period: '12 months', price: '12000' },
+      ],
+      availableFrom: 'now',
+    },
+  ];
+  const steps = nextOobRejectLadderSteps(state, catalog, {
+    types: [10],
+    period: 6,
+    price: 8000,
+    area: [],
+    move_in_date: '28-12-2026',
+  });
+  assert.ok(steps.some((step) => Number(step.period) === 12 && !step.types));
+  assert.ok(steps.some((step) => Array.isArray(step.types) && step.types.includes(11)));
+  assert.ok(steps.some((step) => Boolean(step.moveIn) && step.moveIn !== '28-12-2026'));
 });
 
 test('unanswered qualify flex omits missing budget and stay filters', () => {

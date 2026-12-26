@@ -1,3 +1,5 @@
+import olBotConfig from '../config/ol-bot.js';
+
 /**
  * Single apartment-type vocabulary: search rooms int ↔ catalog label ↔ CRM key.
  */
@@ -30,8 +32,18 @@ export function apartmentTypeFromRooms(rooms) {
   return row ? row.crm : null;
 }
 
+const CRM_APARTMENT_TYPE_KEYS = new Set([
+  'bedspace',
+  'partition',
+  'room',
+  ...ROOM_TYPES
+    .map((row) => row.crm)
+    .filter((crm) => crm !== 'single_room' && crm !== 'ensuite_room'),
+]);
+
 /**
  * Bitrix OL Bot Apartment Type has Room, not Single/Ensuite.
+ * Generic apartment is not a CRM enum and is omitted from the leave snapshot.
  *
  * @param {string|null|undefined} apartmentType
  * @returns {string|null}
@@ -40,7 +52,7 @@ export function crmApartmentTypeKey(apartmentType) {
   const key = String(apartmentType || '').trim();
   if (!key) return null;
   if (key === 'single_room' || key === 'ensuite_room' || key === 'room') return 'room';
-  return key;
+  return CRM_APARTMENT_TYPE_KEYS.has(key) ? key : null;
 }
 
 /**
@@ -65,6 +77,35 @@ export const APARTMENT_TYPE_CODES = [0, 1, 2, 3];
 
 /** Sharing catalog codes (Single / Ensuite rooms). */
 export const SHARING_TYPE_CODES = [10, 11];
+
+/**
+ * Guest count from saved residents / extras.guests.
+ *
+ * @param {object|null|undefined} state
+ * @returns {number|null}
+ */
+export function occupancyGuestCount(state) {
+  const guests = Number(state?.extras?.guests);
+  if (Number.isFinite(guests) && guests > 0) return guests;
+  const residents = String(state?.residents || '');
+  if (residents === 'alone') return 1;
+  if (residents === 'couple') return 2;
+  if (residents === 'family' || residents === 'friends') return 3;
+  return null;
+}
+
+/**
+ * HK catalog floor for two or more guests. AED catalog keeps its own prices.
+ *
+ * @param {number|null|undefined} guests
+ * @param {string|null|undefined} [currency]
+ * @returns {number}
+ */
+export function occupancySearchMinPrice(guests, currency = null) {
+  if (!(Number(guests) >= 2)) return 0;
+  if (String(currency || '').toUpperCase() === 'AED') return 0;
+  return Number(olBotConfig.search.coupleMinPriceHkd) || 0;
+}
 
 /**
  * Client asked for a whole apartment (not Single/Ensuite/sharing).

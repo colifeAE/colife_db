@@ -10,6 +10,7 @@ use App\Models\OlBotTemplateVersion;
 use App\Services\OlBotAlaioQuota;
 use App\Support\OlBotCatalogDefaults;
 use App\Support\OlBotContext;
+use App\Support\OlBotTemplateDiff;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -472,18 +473,69 @@ class TemplateController extends Controller
     }
 
     /**
-     * Show one version body.
+     * Show one version body and a line diff against another version of the same key.
      */
     public function show(Request $request, OlBotTemplateVersion $version): Response
     {
         $bot = OlBotContext::current($request);
         abort_unless((int) $version->bot_id === (int) $bot->id, 404);
 
+        $siblings = OlBotTemplateVersion::query()
+            ->where('bot_id', $bot->id)
+            ->where('template_key', $version->template_key)
+            ->where('kind', $version->kind)
+            ->orderByDesc('id')
+            ->limit(40)
+            ->get(['id', 'note', 'is_active', 'created_at']);
+
+        $compare = $this->compareVersion($request, $bot, $version);
+        $diff = $compare
+            ? OlBotTemplateDiff::lines((string) $compare->body, (string) $version->body)
+            : [];
+
         return Inertia::render('OlBot/TemplateShow', [
             'version' => $version,
+            'compare' => $compare?->only(['id', 'note', 'is_active', 'created_at']),
+            'siblings' => $siblings,
+            'diff' => $diff,
+            'diffStats' => OlBotTemplateDiff::stats($diff),
             'backUrl' => $this->editUrlForScope($bot, $this->scopeFromTemplateKey($bot, $version->template_key)),
             ...$this->botProps($bot),
         ]);
+    }
+
+    /**
+     * Resolve the version to compare against.
+     */
+    private function compareVersion(
+        Request $request,
+        OlBotBot $bot,
+        OlBotTemplateVersion $version,
+    ): ?OlBotTemplateVersion {
+        $compareId = (int) $request->query('compare', 0);
+        if ($compareId > 0) {
+            $compare = OlBotTemplateVersion::query()
+                ->where('bot_id', $bot->id)
+                ->whereKey($compareId)
+                ->first();
+            abort_unless(
+                $compare
+                && $compare->template_key === $version->template_key
+                && $compare->kind === $version->kind
+                && (int) $compare->id !== (int) $version->id,
+                404,
+            );
+
+            return $compare;
+        }
+
+        return OlBotTemplateVersion::query()
+            ->where('bot_id', $bot->id)
+            ->where('template_key', $version->template_key)
+            ->where('kind', $version->kind)
+            ->where('id', '<', $version->id)
+            ->orderByDesc('id')
+            ->first();
     }
 
     /**

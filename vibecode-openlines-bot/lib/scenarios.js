@@ -5,6 +5,7 @@ import {
   APARTMENT_TYPE_CODES,
   apartmentTypeFromRooms,
   coerceTypesForApartmentIntent,
+  occupancyGuestCount,
   roomsFromCatalogType,
 } from './types.js';
 import {
@@ -270,73 +271,6 @@ export function isPostponedMoveIn(ddMmYyyy, postponedFromDate = null) {
 }
 
 /**
- * Client asked for both a whole apartment and a room.
- *
- * @param {string} text
- * @returns {boolean}
- */
-export function looksLikeBothApartmentAndRoom(text) {
-  const t = String(text || '');
-  const hasApartment = /(?:^|[^\p{L}\p{N}])(?:квартир\p{L}*|апартамент\p{L}*|apartments?|flats?)(?=[^\p{L}\p{N}]|$)/iu.test(t);
-  const hasRoom = /(?:^|[^\p{L}\p{N}])(?:rooms?|комнат[аыуе])(?=[^\p{L}\p{N}]|$)/iu.test(t);
-  if (!hasApartment || !hasRoom) return false;
-  return /(?:\bboth\b|\band\b|\bor\b|\btoo\b|оба|обе|\bили\b)/iu.test(t);
-}
-
-/**
- * Whole apartment / flat (not sharing room).
- *
- * @param {string} text
- * @returns {boolean}
- */
-export function looksLikeWholeApartment(text) {
-  const t = String(text || '');
-  if (looksLikeBothApartmentAndRoom(t)) return true;
-  if (looksLikeRoomRequest(t)) return false;
-  return (
-    /(?:^|[^\p{L}\p{N}])(?:квартир\p{L}*|апартамент\p{L}*|apartments?|flats?|whole\s+apartment|private\s+apartment|отдельн\p{L}*\s+квартир\p{L}*|studio|[1-3]\s*-?\s*br|[1-3]\s*-?\s*bedrooms?)(?=[^\p{L}\p{N}]|$)/iu.test(
-      t,
-    )
-  );
-}
-
-export function looksLikeRoomRequest(text) {
-  const t = String(text || '');
-  if (looksLikeBothApartmentAndRoom(t)) return false;
-  // Whole apartments stay off sharing; Single/Ensuite/room → sharing catalog search.
-  if (
-    /(?:^|[^\p{L}\p{N}])(?:studio|[1-3]\s*-?\s*br|[1-3]\s*-?\s*bedrooms?|bedroom\s*apartment|квартир\p{L}*)(?=[^\p{L}\p{N}]|$)/iu.test(
-      t,
-    )
-  ) {
-    return false;
-  }
-  return /(?:^|[^\p{L}\p{N}])(?:ensuite(?:\s+room)?|single\s*rooms?|private\s+room|rooms?|bedspaces?|bed\s*spaces?|partition|master[-\s]?rooms?|shared\s*rooms?|shared\s*accommodation|co-?living|комнат[аыуе]|койк\p{L}*)(?=[^\p{L}\p{N}]|$)/iu.test(
-    t,
-  );
-}
-
-/**
- * Stay duration is short-term — not "move in in N days".
- *
- * @param {string} text
- * @returns {boolean}
- */
-export function looksLikeShortTerm(text) {
-  const t = String(text || '');
-  return (
-    /\b(weekly|per\s*week|week\s*option|short[-\s]?term)\b/i.test(t)
-    || /посуточ|понедельн|подмесяц/i.test(t)
-    || /(?:^|[^\p{L}\p{N}])на\s+(?:неделю|две\s+недели|пару\s+недель)(?=[^\p{L}\p{N}]|$)/iu.test(t)
-    || /\bless\s+than\s+a\s+month\b/i.test(t)
-    || /(?:^|[^\p{L}\p{N}])меньше\s+месяца(?=[^\p{L}\p{N}]|$)/iu.test(t)
-    || /(?:^|[^\p{L}\p{N}])(?:for|на|сроком)\s*([1-9]|[12]\d)\s*(?:days?|дн(?:я|ей|ень)?|weeks?|недел\p{L}*)(?=[^\p{L}\p{N}]|$)/iu.test(t)
-    || /(?:^|[^\p{L}\p{N}])([1-9]|[12]\d)\s*(?:days?|дн(?:я|ей|ень)?|weeks?|недел\p{L}*)\s*(?:rental|stay|аренд|прожив)/iu.test(t)
-    || /住兩個星期|住两星期|兩個星期|两个星期/.test(t)
-  );
-}
-
-/**
  * @param {number|null|undefined} period
  * @returns {string|null}
  */
@@ -499,9 +433,9 @@ export function hydrateStateFromText(state, text, opts = {}) {
   if (extractedUnit && !state.unitNumber) state.unitNumber = extractedUnit;
   const unitInFocus = isUnitInFocus(state);
 
-  if (looksLikeBothApartmentAndRoom(text) && !unitInFocus) {
-    state.extras.housingBoth = true;
-    if (!state.apartmentType || ['room', 'single_room', 'ensuite_room'].includes(String(state.apartmentType))) {
+  const shareType = ['room', 'single_room', 'ensuite_room'].includes(String(state.apartmentType || ''));
+  if (state.extras?.housingBoth && !unitInFocus) {
+    if (!state.apartmentType || shareType) {
       state.apartmentType = 'apartment';
     }
     state.types = [];
@@ -509,52 +443,25 @@ export function hydrateStateFromText(state, text, opts = {}) {
       route(null);
       if (state.category === 'sharing') state.category = null;
     }
-  } else if (looksLikeRoomRequest(text) && !unitInFocus) {
-    state.extras.housingBoth = false;
-    if (/\bensuite(?:\s+room)?\b/i.test(text)) {
-      state.apartmentType = 'ensuite_room';
-      state.types = [11];
-    } else if (/\bsingle\s*rooms?\b/i.test(text)) {
-      state.apartmentType = 'single_room';
-      state.types = [10];
-    } else {
-      state.apartmentType = 'room';
-      state.types = [];
-    }
   } else if (Array.isArray(state.types) && state.types.length) {
-    state.apartmentType = apartmentTypeFromRooms(state.types[0]);
-    const shareType = ['room', 'single_room', 'ensuite_room'].includes(String(state.apartmentType || ''));
+    const apartmentPool = state.types.every((code) => Number(code) >= 0 && Number(code) <= 3);
+    state.apartmentType = state.types.length > 1 && apartmentPool
+      ? 'apartment'
+      : apartmentTypeFromRooms(state.types[0]);
+    const savedShareType = ['room', 'single_room', 'ensuite_room'].includes(String(state.apartmentType || ''));
     if (
       state.activeScenario === 'sharing'
       && state.apartmentType
-      && !shareType
+      && !savedShareType
     ) {
       route(null);
       if (state.category === 'sharing') state.category = null;
     }
-  } else if (
-    looksLikeWholeApartment(text)
-    && !['room', 'single_room', 'ensuite_room'].includes(String(state.apartmentType || ''))
-  ) {
-    state.extras.housingBoth = false;
-    state.apartmentType = 'apartment';
-    if (state.activeScenario === 'sharing') {
-      route(null);
-      if (state.category === 'sharing') state.category = null;
-    }
-  }
-
-  if (
-    looksLikeShortTerm(text)
-    && !state.extras?.shortTermAccepted
-    && (state.period == null || Number(state.period) >= 1)
-  ) {
-    state.period = 0.5;
   }
 
   if (
     (state.activeScenario === 'short_term' || state.category === 'short_term')
-    && looksLikeShortTermAccept(text)
+    && state.extras?.shortTermAcceptThisTurn
     && !(Number(state.period) >= 1)
   ) {
     state.period = 1;
@@ -562,9 +469,8 @@ export function hydrateStateFromText(state, text, opts = {}) {
 
   state.extras.areaFlexible = Boolean(areaFlexible);
 
-  if (looksLikeHousingBreakage(text)) state.extras.housingBreakageHint = true;
-  if (looksLikeCurrentResident(text)) state.extras.tenantResidentHint = true;
-  const tenantNow = !unitInFocus && looksLikeTenantIssue(text, state);
+  const leadIntent = String(state.extras?.leadIntent || '');
+  const tenantNow = !unitInFocus && leadIntent === 'tenant';
 
   const terminalLock = state.activeScenario === 'non_target'
     || state.category === 'non_target'
@@ -574,13 +480,17 @@ export function hydrateStateFromText(state, text, opts = {}) {
     route('non_target');
     if (canReplaceCategory(state.category, 'non_target')) state.category = 'non_target';
     state.extras.tenantIssue = true;
-  } else if (!terminalLock && looksLikeNonTarget(text) && !unitInFocus) {
+  } else if (
+    !terminalLock
+    && (leadIntent === 'recruiting' || leadIntent === 'non_target')
+    && !unitInFocus
+  ) {
     route('non_target');
     if (canReplaceCategory(state.category, 'non_target')) state.category = 'non_target';
   } else if (
     !terminalLock
     && !unitInFocus
-    && looksLikeCorporateAccommodation(text)
+    && leadIntent === 'corporate'
     && (!Array.isArray(allowedScenarios) || allowedScenarios.includes('corporate_accommodation'))
   ) {
     route('corporate_accommodation');
@@ -599,16 +509,17 @@ export function hydrateStateFromText(state, text, opts = {}) {
     && !unitInFocus
     && !state.extras?.shortTermAccepted
     && !(Number(state.period) >= 1)
-    && (
-      looksLikeShortTerm(text)
-      || (Number(state.period) > 0 && Number(state.period) < 1)
-    )
+    && Number(state.period) > 0
+    && Number(state.period) < 1
     && !['short_term', 'sharing', 'ejari'].includes(state.activeScenario || '')
   ) {
     route('short_term');
     if (canReplaceCategory(state.category, 'short_term')) state.category = 'short_term';
   } else if (!state.activeScenario) {
-    if (looksLikeRoomRequest(text) && !unitInFocus) {
+    if (
+      !unitInFocus
+      && ['room', 'single_room', 'ensuite_room'].includes(String(state.apartmentType || ''))
+    ) {
       route('sharing');
     } else if (
       state.extras?.days_to_checkin != null
@@ -644,7 +555,8 @@ export function hydrateStateFromText(state, text, opts = {}) {
     (state.activeScenario === 'short_term' || state.category === 'short_term')
     && state.extras?.shortTermNoticeSent
     && looksLikeNegative(text)
-    && !looksLikeShortTermAccept(text)
+    && !state.extras?.shortTermAccepted
+    && !state.extras?.shortTermAcceptThisTurn
   ) {
     route('non_target');
     if (canReplaceCategory(state.category, 'non_target')) state.category = 'non_target';
@@ -681,6 +593,8 @@ export function hydrateStateFromText(state, text, opts = {}) {
       period: state.period,
       days_to_checkin: state.extras.days_to_checkin,
       move_in_date: searchMoveInDate(state) || state.savedMoveInDate || state.routingMoveInDate,
+      guests: occupancyGuestCount(state) ?? undefined,
+      occupancyCurrency: String(state.extras?.currency || ''),
     }, loadOfferApartments(portalId));
     if (classified.category && canReplaceCategory(state.category, classified.category)) {
       state.category = classified.category;
@@ -861,117 +775,6 @@ export function applyClientMoveInDate(state, moveInDate, moveInWindowEnd = undef
 }
 
 /**
- * Job / vacancy / recruiting intent.
- *
- * @param {string} text
- * @returns {boolean}
- */
-export function looksLikeJobIntent(text) {
-  const t = String(text || '');
-  return (
-    /\b(vacanc(?:y|ies)|hiring|job\s*opening|open\s*position|career|recruit)/i.test(t)
-    || /\bopen\s+vacations?\b/i.test(t)
-    || /\b(?:looking|searching)\s+for\s+(?:a\s+)?jobs?\b/i.test(t)
-    || /\b(?:find|need|want)\s+a\s+job\b/i.test(t)
-    || /\bjob\s+search\b/i.test(t)
-    || /\b(?:any|open)\s+jobs?\b/i.test(t)
-    || /ваканси|трудоустр|рекрут|работа\s+у\s+вас|ищ[уе]\s+работ/i.test(t)
-  );
-}
-
-/**
- * Corporate / group housing intent.
- *
- * @param {string} text
- * @returns {boolean}
- */
-export function looksLikeCorporateAccommodation(text) {
-  const t = String(text || '');
-  return (
-    /\b(corporate\s+(?:housing|accommodation|stay|rental)|company\s+(?:housing|accommodation|stay)|staff\s+housing|employee\s+(?:housing|accommodation)|group\s+booking)\b/i.test(t)
-    || /корпоратив|для\s+компании|размещени\p{L}*\s+сотрудник|группов\p{L}*\s+размещен/iu.test(t)
-    || /公司住宿|員工宿舍|团体住宿/.test(t)
-  );
-}
-
-/**
- * Vacancies / partnerships / non-rental intents → non_target before LLM.
- *
- * @param {string} text
- * @returns {boolean}
- */
-export function looksLikeNonTarget(text) {
-  const t = String(text || '');
-  return (
-    looksLikeJobIntent(t)
-    || /\b(cooperat|partners?hip|collaborat|franchise|b2b)\b/i.test(t)
-    || /сотрудничеств|партн[её]рств|совместн\w*\s+проект/i.test(t)
-  );
-}
-
-/**
- * @param {string} text
- * @returns {boolean}
- */
-export function looksLikeCurrentResident(text) {
-  const t = String(text || '');
-  return (
-    /(?:уже\s+)?живу\s+(?:у\s+вас|в\s+вашей|в\s+colife)|я\s+(?:ваш\s+)?жилец|я\s+уже\s+жилец|живу\s+в\s+вашей\s+квартир/i.test(t)
-    || /\b(already\s+(live|living)\s+(here|with\s+you|at\s+colife)|i\s+live\s+(here|in\s+your)|i(?:'m| am)\s+(?:a\s+)?(?:current\s+)?tenant|current\s+tenant)\b/i.test(t)
-    || /我而家住緊|我是租客|我住緊你哋/.test(t)
-  );
-}
-
-/**
- * @param {string} text
- * @returns {boolean}
- */
-export function looksLikeHousingBreakage(text) {
-  const t = String(text || '');
-  return (
-    /поломк|протечк|сломал|теч[её]т|засор/i.test(t)
-    || /не\s+работает.{0,30}(кран|смесител|унитаз|двер|замк|кондицион|интернет|свет|розетк)/i.test(t)
-    || /у меня в квартире.{0,40}(поломк|протечк|теч|не работает|сломал)/i.test(t)
-    ||     /\b(maintenance|repair|broken|leak)\b.{0,40}\b(flat|apartment|room|unit)\b/i.test(t)
-    || /\b(flat|apartment|room|unit)\b.{0,40}\b(broken|leak|repair|maintenance)\b/i.test(t)
-    || /\b(aircon|air[- ]?conditioning|\bac)\b.{0,40}\b(broken|not working|doesn't work|does not work|faulty|fault)\b/i.test(t)
-    || /\b(broken|not working)\b.{0,20}\b(aircon|air[- ]?conditioning|\bac)\b/i.test(t)
-    || /кондиционер.{0,20}не\s+работает|не\s+работает.{0,20}кондиционер/i.test(t)
-  );
-}
-
-/**
- * Current tenant / maintenance issues → non_target (not new rental qualify).
- * Hints may accumulate across turns (breakage, then «живу у вас»).
- *
- * @param {string} text
- * @param {import('./state.js').DialogState|null|undefined} [state]
- * @returns {boolean}
- */
-export function looksLikeTenantIssue(text, state = null) {
-  const t = String(text || '');
-  const residentHere = looksLikeCurrentResident(t) || Boolean(state?.extras?.tenantResidentHint);
-  const housingBreakage = looksLikeHousingBreakage(t) || Boolean(state?.extras?.housingBreakageHint);
-  const myFlatBreakage = /у меня в квартире.{0,40}(поломк|протечк|теч|не работает|сломал)/i.test(t);
-  return myFlatBreakage || looksLikeTenantStayIssue(t) || (residentHere && (housingBreakage || looksLikeTenantStayIssue(t)));
-}
-
-/**
- * Current-stay issues beyond breakage: renewal, eviction, relocation.
- *
- * @param {string} text
- * @returns {boolean}
- */
-export function looksLikeTenantStayIssue(text) {
-  const t = String(text || '');
-  return (
-    /продл\p{L}*\s+(?:договор|аренд)|высел|пересел|переезд\s+из\s+вашей/iu.test(t)
-    || /\b(?:renewal|renewing|renew\s+(?:my\s+)?(?:lease|contract|stay|tenancy)|extend(?:ing)?\s+(?:my\s+)?(?:lease|contract|stay|tenancy)|eviction|evicted|relocat(?:e|ion)\s+(?:from|out of)\s+(?:my\s+)?(?:room|flat|apartment|unit))\b/i.test(t)
-    || /續租|退租|搬遷|续租|退租/.test(t)
-  );
-}
-
-/**
  * Short greeting with no rental params — first reply can be a code template.
  *
  * @param {string} text
@@ -1014,7 +817,7 @@ function applyShortTermAcceptFromTranscript(state) {
     if (!seenNotice || !raw.startsWith('User: ')) continue;
     const body = raw.slice(6);
     if (isRobotOnlyMessage(body)) continue;
-    if (looksLikeShortTermAccept(body)) acceptedAfterNotice = true;
+    if (state.extras?.shortTermAccepted || Number(state.period) >= 1) acceptedAfterNotice = true;
   }
   if (!seenNotice) return;
   state.extras = state.extras || {};
@@ -1050,24 +853,6 @@ export function looksLikeAffirmative(text) {
     || /^(yes|да)[,!]?\s+(?:sure|ok|okay|of course|open|ready|fine)[.!,…]*$/iu.test(t)
     || /^(yes|да)[,!]?\s+(?:i can|i could|we can|i will|могу)(?:\s+(?:do(?:\s+(?:it|that))?|stay|consider(?:\s+(?:it|that))?))?[.!,…]*$/iu.test(t)
     || /готов\p{L}*\s+(?:рассмотр|на\s+месяц|от\s+месяц|30)/iu.test(t)
-  );
-}
-
-/**
- * Client accepts the 30-day minimum, including stay-length phrasing.
- *
- * @param {string} text
- * @returns {boolean}
- */
-export function looksLikeShortTermAccept(text) {
-  if (looksLikeAffirmative(text)) return true;
-  const raw = String(text || '').trim();
-  const t = (raw.split(/\n/).map((line) => line.trim()).find(Boolean) || '');
-  if (!t || t.length > 80) return false;
-  return (
-    /\b(?:i can|i could|we can|i(?:'m| am) (?:open|ready|fine|ok|okay)|happy to)\b.{0,32}\b(?:30\s*days?|a month|1\s*month|one month)\b/iu.test(t)
-    || /^(?:30\s*days?(?:\s+or longer)?|(?:a|1|one)\s*month)\s+(?:is\s+)?(?:fine|ok|okay|good|works)[.!,…]*$/iu.test(t)
-    || /(?:могу|можем)\s+(?:на\s+)?(?:30\s*(?:дн(?:я|ей)?|days?)|месяц)/iu.test(t)
   );
 }
 
@@ -1168,7 +953,7 @@ export function looksLikeNegative(text) {
 export function greetingIntroOnly(greeting) {
   const t = String(greeting || '').trim();
   if (!t) return '';
-  if (!t.includes('?')) return t;
+  if (!/[?？]/.test(t)) return t;
   const markers = [
     'Когда вы',
     'Когда планируете',
@@ -1178,7 +963,9 @@ export function greetingIntroOnly(greeting) {
     'What type',
     'How long',
     'Какой у вас',
-    '你',
+    '請問',
+    '你想',
+    '你計劃',
   ];
   let cut = -1;
   const lower = t.toLowerCase();
@@ -1438,6 +1225,7 @@ export function looksLikeTechnicalClientText(text) {
     || /\b(?:agentInstruction|tool_call|function_call)\b/i.test(t)
     || /\bUF_CRM_[A-Z0-9_]+\b/.test(t)
     || /\bterminal\s*[AB]\b/i.test(t)
+    || /previous response was blocked|occupancy logic requirement/i.test(t)
   );
 }
 
@@ -1576,7 +1364,7 @@ export function clampToMaxQuestions(text, maxQuestions = 2) {
   }
 
   const marks = [...t.matchAll(/[?？]/g)];
-  if (marks.length > max) {
+  if (marks.length > max && !/\/tproduct\//i.test(t)) {
     const cutAt = marks[max - 1].index + 1;
     const cut = t.slice(0, cutAt).trim();
     const rest = t.slice(cutAt);

@@ -2,11 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createDialogState } from '../lib/state.js';
 import { handoffSearchGate, executeTool, searchFiltersReady } from '../lib/tools.js';
-import { hydrateClientTurn } from './helpers.js';
 import { setApartmentsCache } from '../lib/catalog.js';
-import { warmTestHandbooks } from './helpers.js';
+import { hydrateClientTurn, installAskedQualifyFieldsTestHook, warmTestHandbooks } from './helpers.js';
+import { applyClientIntent } from '../lib/clientIntent.js';
+import { clientIntentTestStandIn } from './clientIntentStandIn.js';
 
 warmTestHandbooks();
+installAskedQualifyFieldsTestHook();
 
 const sample = [
   {
@@ -91,6 +93,8 @@ test('gate asks offer feedback on bare reject before next search', () => {
   state.shownLinks = ['https://colife.ae/catalog/tproduct/1'];
   state.excludeIds = [1];
   state.transcript = ['User: нет'];
+  applyClientIntent(state, clientIntentTestStandIn('нет'));
+  applyClientIntent(state, clientIntentTestStandIn('нет'));
   assert.equal(handoffSearchGate(state)?.error, 'offer_feedback_required');
 });
 
@@ -111,6 +115,7 @@ test('gate requires flex after reject exhausts catalog', () => {
   state.extras.lastSearchNotFound = true;
   state.extras.emptySearchProbe = { kind: 'budget', budget: 7000, count: 1, minPrice: 6599 };
   state.transcript = ['User: нет'];
+  applyClientIntent(state, clientIntentTestStandIn('нет'));
   assert.equal(handoffSearchGate(state)?.error, 'flex_required');
 });
 
@@ -122,7 +127,28 @@ test('gate allows leave after flex retry still empty', () => {
   state.extras.flexApplied = true;
   state.extras.searchedAfterFlex = true;
   state.transcript = ['User: нет'];
+  applyClientIntent(state, clientIntentTestStandIn('нет'));
   assert.equal(handoffSearchGate(state), null);
+});
+
+test('search_apartments requires stay length before first offer', async () => {
+  setApartmentsCache(sample, 1);
+  const state = createDialogState();
+  state.extras.portalId = 1;
+  state.budget = 7000;
+  state.types = [0];
+  state.apartmentType = 'studio';
+  state.routingMoveInDate = '28-12-2026';
+  state.savedMoveInDate = '28-12-2026';
+  const runtime = { pendingAnswers: [], pendingHandoff: null };
+  const blocked = await executeTool(
+    state,
+    'search_apartments',
+    { types: [0], price: 7000, period: 3 },
+    runtime,
+  );
+  assert.equal(blocked.error, 'period_required');
+  assert.equal(state.searchAttempts || 0, 0);
 });
 
 test('search_apartments requires budget before first offer', async () => {
@@ -285,7 +311,8 @@ test('search_apartments offers closest over-budget apartment instead of a raise-
   assert.ok(hit.apartments?.length);
   assert.equal(hit.apartments[0].apartment.apartmentId, 1);
   assert.match(hit.apartments[0].apartment.comment || '', /higher|budget/i);
-  assert.match(hit.agentInstruction || '', /slightly above your budget/i);
+  assert.match(hit.agentInstruction || '', /above your budget/i);
+  assert.doesNotMatch(hit.agentInstruction || '', /slightly above your budget/i);
   assert.doesNotMatch(hit.agentInstruction || '', /raise the budget/i);
 });
 
@@ -349,6 +376,7 @@ test('unit in focus blocks leave even when unit link was shown', () => {
   const gated = handoffSearchGate(state);
   assert.equal(gated?.error, 'unit_in_focus');
   state.transcript = ['User: please connect me to an operator'];
+  applyClientIntent(state, clientIntentTestStandIn('please connect me to an operator'));
   assert.equal(handoffSearchGate(state), null);
 });
 
@@ -358,6 +386,7 @@ test('unit in focus allows leave on booking confirmation', () => {
   state.unitLookupStatus = 'found';
   state.shownLinks = ['https://colife.hk/x'];
   state.transcript = ['User: хочу забронировать'];
+  applyClientIntent(state, clientIntentTestStandIn('хочу забронировать'));
   assert.equal(handoffSearchGate(state), null);
 });
 
@@ -427,14 +456,14 @@ test('corporate leave does not require catalog search', async () => {
   state.transcript = ['User: company housing for 10 people'];
   assert.equal(handoffSearchGate(state)?.error, 'corporate_handoff_reason_required');
   assert.equal(
-    handoffSearchGate(state, 'передаю специалисту по корпоративному размещению'),
+    handoffSearchGate(state, 'corporate_accommodation'),
     null,
   );
   const runtime = { pendingAnswers: ['Подключаю специалиста Colife.'], pendingHandoff: null };
   const leave = await executeTool(
     state,
     'leave_chat',
-    { reason: 'передаю специалисту по корпоративному размещению' },
+    { reason: 'corporate_accommodation' },
     runtime,
   );
   assert.equal(leave.left, true);
@@ -628,6 +657,7 @@ test('search returns up to 5 when client asks for all listings', async () => {
   state.types = [0];
   state.routingMoveInDate = '28-12-2026';
   state.transcript = ['User: I want all the listings in JVC under 7000'];
+  applyClientIntent(state, clientIntentTestStandIn('I want all the listings in JVC under 7000'));
   const runtime = { pendingAnswers: [], pendingHandoff: null };
   const hit = await executeTool(
     state,
@@ -672,6 +702,45 @@ test('model exclude_ids of unshown hits do not hide the next batch', async () =>
   const ids = (hit.apartments || []).map((row) => Number(row.apartment?.apartmentId));
   assert.ok(ids.includes(2));
   assert.ok(!ids.includes(1));
+});
+
+test('occupancy offer may mention manager confirmation', async () => {
+  const state = createDialogState();
+  state.language = 'en';
+  state.activeScenario = 'sharing';
+  state.category = 'sharing';
+  state.budget = 16000;
+  state.period = 6;
+  state.routingMoveInDate = '20-01-2027';
+  state.apartmentType = 'room';
+  state.residents = 'couple';
+  state.extras.sharingMultiResidentHandoff = true;
+  state.extras.sandbox = true;
+  state.transcript = ['User: 2 people, room, budget 16000 HKD'];
+  const runtime = {
+    pendingAnswers: [],
+    pendingHandoff: null,
+    searchedThisTurn: true,
+    lastSearchCount: 1,
+    lastSearchLinks: ['https://colife.hk/tproduct/70-1'],
+    lastSearchApartments: [
+      { apartment: { title: 'Single Room 70.1', link: 'https://colife.hk/tproduct/70-1', price: 14500, unitNumber: '70.1' } },
+    ],
+  };
+  const offer = await executeTool(
+    state,
+    'make_answer',
+    { text: 'Unit 70.1 https://colife.hk/tproduct/70-1 — 14500 HKD. A manager will confirm whether this option is available for two people. Which one do you want?' },
+    runtime,
+  );
+  assert.equal(offer.ok, true);
+  const blocked = await executeTool(
+    state,
+    'make_answer',
+    { text: 'Connecting a Colife specialist.' },
+    runtime,
+  );
+  assert.equal(blocked.error, 'occupancy_choice_required');
 });
 
 test('make_answer appends missing search links', async () => {
@@ -810,6 +879,7 @@ test('model room types are ignored until the client names a type', async () => {
   state.routingMoveInDate = '01-01-2027';
   state.shownLinks = ['https://colife.hk/tproduct/8'];
   state.transcript = ['User: Can you send me more options for under $10000'];
+  applyClientIntent(state, clientIntentTestStandIn('Can you send me more options for under $10000'));
   const runtime = { pendingAnswers: [], pendingHandoff: null };
   const hit = await executeTool(
     state,
@@ -1134,4 +1204,198 @@ test('empty search continues in the same turn with changed catalog filters', asy
   );
   assert.equal(again.apartments?.[0]?.apartment?.apartmentId, 41);
   assert.match(again.agentInstruction || '', /already returned options this turn/i);
+});
+
+test('OOB room reject searches another stay instead of a dearer same-stay pack', async () => {
+  const catalog = [
+    {
+      uid: '71',
+      apartmentId: 71,
+      title: 'Single Room 71',
+      link: 'https://colife.hk/tproduct/71',
+      area: 'Sai Ying Pun',
+      type: 'Single room',
+      rentType: 'R2R',
+      category: 'A',
+      price: 12500,
+      priceVariants: [
+        { period: '6 months', price: '12500' },
+        { period: '12 months', price: '12000' },
+      ],
+      availableFrom: 'now',
+    },
+    {
+      uid: '72',
+      apartmentId: 72,
+      title: 'Single Room 72',
+      link: 'https://colife.hk/tproduct/72',
+      area: 'Wan Chai',
+      type: 'Single room',
+      rentType: 'R2R',
+      category: 'A',
+      price: 14000,
+      priceVariants: [
+        { period: '6 months', price: '14000' },
+        { period: '12 months', price: '13500' },
+      ],
+      availableFrom: 'now',
+    },
+    {
+      uid: '73',
+      apartmentId: 73,
+      title: 'Single Room 73',
+      link: 'https://colife.hk/tproduct/73',
+      area: 'Kennedy Town',
+      type: 'Single room',
+      rentType: 'R2R',
+      category: 'A',
+      price: 11000,
+      priceVariants: [{ period: '12 months', price: '11000' }],
+      availableFrom: 'now',
+    },
+  ];
+  setApartmentsCache(catalog, 1);
+  const state = createDialogState();
+  state.extras.portalId = 1;
+  state.budget = 8000;
+  state.period = 6;
+  state.types = [10];
+  state.apartmentType = 'single_room';
+  state.category = 'out_of_budget';
+  state.activeScenario = 'out_of_budget';
+  state.routingMoveInDate = '28-12-2026';
+  state.savedMoveInDate = '28-12-2026';
+  const firstRuntime = { pendingAnswers: [], pendingHandoff: null };
+  const first = await executeTool(
+    state,
+    'search_apartments',
+    { types: [10], price: 8000, period: 6 },
+    firstRuntime,
+  );
+  assert.ok(first.apartments?.length);
+  assert.equal(
+    first.apartments.some((row) => row.apartment.apartmentId === 73),
+    false,
+  );
+  state.shownLinks = first.apartments.map((row) => row.apartment.link);
+  state.extras.offerFeedbackDone = true;
+  state.extras.lastOfferRejected = true;
+  const second = await executeTool(
+    state,
+    'search_apartments',
+    { types: [10], price: 8000, period: 6 },
+    { pendingAnswers: [], pendingHandoff: null },
+  );
+  assert.ok(second.apartments?.some((row) => row.apartment.apartmentId === 73));
+  assert.equal(second.emptySearchOffer?.kind, 'period');
+  assert.equal(
+    second.apartments.every((row) => [71, 72].includes(row.apartment.apartmentId)),
+    false,
+  );
+});
+
+test('OOB apartment reject does not page more rooms after a mixed first pack', async () => {
+  const catalog = [
+    {
+      uid: '81',
+      apartmentId: 81,
+      title: '2BR Apartment, Mei Sun Lau, HKU',
+      link: 'https://colife.hk/tproduct/81',
+      area: 'HKU',
+      type: '2BR Apartment',
+      rentType: 'R2R',
+      category: 'A',
+      price: 22400,
+      priceVariants: [{ period: '12 months', price: '20400' }],
+      availableFrom: 'December',
+    },
+    {
+      uid: '82',
+      apartmentId: 82,
+      title: 'Single Room, Bowrington building, Wan Chai',
+      link: 'https://colife.hk/tproduct/82',
+      area: 'Wan Chai',
+      type: 'Single room',
+      rentType: 'R2R',
+      category: 'A',
+      price: 10400,
+      priceVariants: [{ period: '12 months', price: '10400' }],
+      availableFrom: 'December',
+    },
+    {
+      uid: '83',
+      apartmentId: 83,
+      title: 'Studio, Test, Central',
+      link: 'https://colife.hk/tproduct/83',
+      area: 'Central',
+      type: 'Studio',
+      rentType: 'R2R',
+      category: 'A',
+      price: 22900,
+      priceVariants: [{ period: '12 months', price: '20900' }],
+      availableFrom: 'December',
+    },
+    {
+      uid: '84',
+      apartmentId: 84,
+      title: 'Single Room 84',
+      link: 'https://colife.hk/tproduct/84',
+      area: 'Jordan',
+      type: 'Single room',
+      rentType: 'R2R',
+      category: 'A',
+      price: 9920,
+      priceVariants: [{ period: '12 months', price: '9920' }],
+      availableFrom: 'December',
+    },
+    {
+      uid: '85',
+      apartmentId: 85,
+      title: '2BR Apartment 85',
+      link: 'https://colife.hk/tproduct/85',
+      area: 'Kennedy Town',
+      type: '2BR Apartment',
+      rentType: 'R2R',
+      category: 'A',
+      price: 30000,
+      priceVariants: [{ period: '12 months', price: '28000' }],
+      availableFrom: 'December',
+    },
+  ];
+  setApartmentsCache(catalog, 1);
+  const state = createDialogState();
+  state.extras.portalId = 1;
+  state.budget = 13000;
+  state.period = 12;
+  state.types = [0, 1, 2, 3];
+  state.apartmentType = 'apartment';
+  state.category = 'out_of_budget';
+  state.activeScenario = 'out_of_budget';
+  state.routingMoveInDate = '28-12-2026';
+  state.savedMoveInDate = '28-12-2026';
+  const first = await executeTool(
+    state,
+    'search_apartments',
+    { types: [0, 1, 2, 3], price: 13000, period: 12 },
+    { pendingAnswers: [], pendingHandoff: null },
+  );
+  assert.ok(first.apartments?.some((row) => /single room/i.test(row.apartment.type)));
+  assert.equal(state.extras.oobRoomsOffered, true);
+  state.shownLinks = first.apartments.map((row) => row.apartment.link);
+  state.extras.offerFeedbackDone = true;
+  state.extras.lastOfferRejected = true;
+  const second = await executeTool(
+    state,
+    'search_apartments',
+    { types: [0, 1, 2, 3], price: 13000, period: 12 },
+    { pendingAnswers: [], pendingHandoff: null },
+  );
+  assert.equal(
+    (second.apartments || []).some((row) => /single room|ensuite/i.test(row.apartment.type)),
+    false,
+  );
+  assert.ok(
+    !(second.apartments || []).length
+    || (second.apartments || []).every((row) => /apartment|studio/i.test(row.apartment.type)),
+  );
 });

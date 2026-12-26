@@ -16,6 +16,7 @@ import {
   ensureUnitCatalogLookup,
   executeTool,
   findByUnitNumber,
+  findCatalogByListedPrice,
   searchFiltersReady,
 } from '../lib/tools.js';
 import { createDialogState } from '../lib/state.js';
@@ -198,4 +199,39 @@ test('housingBoth searches apartment and room pools together', () => {
   state.apartmentType = 'apartment';
   state.extras.housingBoth = true;
   assert.deepEqual(coerceTypesForApartmentIntent(state, []), [0, 1, 2, 3, 10, 11]);
+});
+
+test('two guests keep Single rooms in sharing and both-options search', () => {
+  const coupleRoom = createDialogState();
+  coupleRoom.apartmentType = 'room';
+  coupleRoom.residents = 'couple';
+  coupleRoom.extras.guests = 2;
+  assert.deepEqual(coerceTypesForApartmentIntent(coupleRoom, []), [10, 11]);
+  const both = createDialogState();
+  both.apartmentType = 'apartment';
+  both.extras.housingBoth = true;
+  both.residents = 'couple';
+  both.extras.guests = 2;
+  assert.deepEqual(coerceTypesForApartmentIntent(both, []), [0, 1, 2, 3, 10, 11]);
+});
+
+test('listed price lookup uses catalog headline and ladder prices', () => {
+  setApartmentsCache([
+    {
+      uid: '8900-miss',
+      title: 'Single Room Test',
+      type: 'Single room',
+      price: 9520,
+      priceVariants: [{ period: '1 month', price: '9520' }],
+    },
+    {
+      uid: 'ladder-hit',
+      title: 'Ensuite Test',
+      type: 'Ensuite room',
+      price: 15400,
+      priceVariants: [{ period: '6-12 months', price: '14800' }],
+    },
+  ], 2);
+  assert.equal(findCatalogByListedPrice(2, 8900).length, 0);
+  assert.equal(findCatalogByListedPrice(2, 14800)[0]?.uid, 'ladder-hit');
 });

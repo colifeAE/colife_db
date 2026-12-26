@@ -6,8 +6,10 @@ export default {
     maxResults: 3,
     maxResultsAll: 5,
     priceFlex: 1.1,
+    slightOverBudget: 1.2,
     preferRentType: 'R2R',
     preferCategory: 'A',
+    coupleMinPriceHkd: 14000,
   },
   classify: {
     maxDays: 60,

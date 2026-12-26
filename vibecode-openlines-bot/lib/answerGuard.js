@@ -1,89 +1,16 @@
-import { wantsBookingHandoff, wantsOperator } from './reply.js';
-import { isCatalogUnitConfirmed, looksLikeShortTermNotice, namedUnitFromDialog } from './scenarios.js';
-import { emptySearchAnswerMatchesProbe, emptySearchHandoffDue, extractApartmentIdsFromUrl, upcomingClientMoveInDate } from './searchApartment.js';
-import { apartmentTypeFromRooms, isSharingSearchIntent } from './types.js';
-
-const BOT_SELF_BOOK_RE =
-  /(?:would you like me to|shall i|can i|let me|i('?ll| will| can)|we can)\s+(?:proceed with (?:the )?book|book(?:ing)?(?:\s+(?:it|this|for you))?|arrange (?:the )?(?:book|view)|handle (?:the )?book)|proceed with the booking for you|я\s+(?:могу\s+)?(?:оформ|провед|заброн)|оформить\s+бронь\s+за\s+вас|провести\s+бронирован/i;
-
-const PLURAL_OPTIONS_RE =
-  /\b(several|a few|some|multiple|a couple of)\s+(options?|variants?|apartments?|rooms?|units?)\b/i;
-const PLURAL_OPTIONS_RU_RE =
-  /(^|[^\p{L}\p{N}])(несколько|пара|ряд)\s+(вариант\w*|опци\w*|квартир\w*|комнат\w*)/iu;
-
-const WAIT_PHRASE_RE =
-  /one moment|please wait|подождите|секунд[уы](?:\s+пожалуйста)?|минутк[ау]|одну\s+минуту|момент|hang on|one sec|сейчас (посмотрю|найду|проверю)|i('?ll| will) look|checking.{0,40}(moment|you)|wait a (moment|sec)/i;
-
-const FALSE_FIT_RE =
-  /(?:да[, ]+)?(?:вы\s+)?можете заехать|you can (?:check[\s-]?in|move-?in)|подходит(?:\s+ли)?(?:\s+вам)?(?:\s+эт\w*)?(?:\s+дата|\s+заезд)?|fits your (?:date|move)|available for your (?:requested )?date|да,\s*вы можете/i;
-
-const FALSE_FIT_NEG_RE =
-  /не\s+подходит|не\s+доступ|not (?:available|fit)|cannot check in|won'?t fit|outside the|beyond the|только с|only (?:from|after)/i;
-
-const FALSE_PERIOD_CLAIM_RE =
-  /(?:срок|period|stay).{0,24}подходит|подходит.{0,24}(?:срок|месяц|period)|fits.{0,24}(?:\d+\s*)?months?|(?:can|може[тм]).{0,36}(?:\d+\s*)?(?:months?|мес)|available for (?:your )?(?:\d+\s*)?months?|этот срок (?:вам )?подходит|срок аренды подходит/i;
-
-const AREA_ASK_RE =
-  /(?:what|which)\s+(?:area|district|neighbourhood|neighborhood)|preferred area|какой\s+район|в каком районе|какой район (?:вас )?интересу|where (?:do you|would you).{0,20}(?:live|stay|prefer)|which district/i;
-
-const GOODBYE_RE =
-  /хорошего дня|всего доброго|до свидания|спасибо за обращение|спасибо за интерес|have a (great|nice|good) day|thank you for (reaching|contacting|your interest)|goodbye|all the best|приятного дня|多謝你的興趣/i;
-
-const POSTPONED_NOTICE_RE =
-  /бронирован\p{L}*\s+становится\s+доступн|booking becomes available|можете ли заехать раньше|can you move in before|максимум за\s*3-4\s*месяц|2–3\s*недел/iu;
-
-const EMPTY_SEARCH_EXPLAIN_RE =
-  /не\s+нашёл|не\s+нашел|не\s+нашл|нет\s+(?:подход|свободн|вариант)|(?:don'?t|do not)\s+have\s+(?:any\s+)?(?:apartments?|options?|units?)|no (?:matching |suitable |available |more )?options?|couldn'?t find|could not find|nothing (?:available|matched|found)|no apartments?\b|по\s+этим\s+(?:параметр|фильтр)|for (?:your |these )?filters|at (?:your )?budget|на\s+ваш\s+бюджет|сейчас нет|currently (?:no|not)|unavailable for|minimum (?:price|in (?:our |the )?catalog)|каталог\w*\s+минимум|минимум\s+в\s+каталог|already (?:sent|shared|offered)|уже (?:отправ|показ)/i;
-
-const ROOM_PUSH_RE =
-  /\bshared\s+apartment\b|\bsharing\b|\bsingle\s*room\b|\bensuite(?:\s+room)?\b|look(?:ing)? for a room|room in a (?:shared|coliving)|комнат[ауы]\s+в\s+(?:шеринг|sharing)|совместн\w*\s+квартир|подселен/i;
-
-const OVER_BUDGET_CAPTION_RE =
-  /i can offer .{0,48}above|могу предложить.{0,48}выше бюджет|可以提供稍高於預算/i;
-const OFFER_CAPTION_RE = {
-  budget: OVER_BUDGET_CAPTION_RE,
-  period: /i can offer .{0,64}(?:stay|month)|могу предложить.{0,64}срок|可以提供.{0,32}租期/i,
-  move_in: /i can offer .{0,64}(?:date|move-in)|могу предложить.{0,64}дат|可以提供.{0,32}入住/i,
-  type: /i can offer .{0,64}type|могу предложить.{0,64}тип|可以提供.{0,32}類型/i,
-};
-
-const REASK_PATTERNS = [
-  {
-    field: 'period',
-    has: (s) => Number(s.period) > 0,
-    re: /how long|how many months|на какой срок|на сколько\s+(?:месяц|мес)|срок аренд|how long (are you|do you).*(stay|rent)|duration of (your )?stay|confirm.{0,20}(?:period|stay|срок)|подтверд\w*.{0,20}срок/i,
-  },
-  {
-    field: 'budget',
-    has: (s) => Number(s.budget) > 0,
-    re: /what('?s| is) your (monthly )?budget|какой\s+у\s+вас\s+бюджет|бюджет в месяц|how much.*(pay|spend)|confirm.{0,20}budget|подтверд\w*.{0,20}бюджет/i,
-  },
-  {
-    field: 'move_in',
-    has: (s) => Boolean(s.routingMoveInDate || s.savedMoveInDate || s.extras?.days_to_checkin != null),
-    re: /when (would you|do you|are you).*(check in|move in)|когда.*(заезд|заехать|переезд)|(?<!different |another |later |earlier |other |new |смен\w* |друг\w* )move-?in date|(?<!друг\w* |смен\w* )дата заезда|confirm.{0,24}(?:move-?in|check-?in|date)|подтверд\w*.{0,24}(?:заезд|дат)|exact date|which day|what day|specify.{0,48}(?:date|day)|точн\w*\s+дат|какой день/i,
-  },
-  {
-    field: 'type',
-    has: (s) => Boolean(s.apartmentType) || (Array.isArray(s.types) && s.types.length > 0),
-    re: /what (?:type|kind) of (?:apartment|flat|unit|housing)|which (?:apartment )?type|studio or|1\s*br or|какой\s+тип|какой\s+вариант\s+жиль|студия или|сколько\s+комнат|1\s*или\s*2\s*спальн|confirm.{0,20}type|подтверд\w*.{0,20}тип/i,
-  },
-  {
-    field: 'residents',
-    has: (s) => Boolean(s.residents),
-    re: /how many (?:people|persons|guests|residents)|who will (?:stay|live)|сколько\s+человек|кто\s+будет\s+прожив|на\s+сколько\s+человек|confirm.{0,20}residents|подтверд\w*.{0,20}(?:жильц|человек)/i,
-  },
-  {
-    field: 'unit',
-    has: (s) => Boolean(s.unitNumber),
-    re: / wh(?:at|ich) unit|unit number|какой\s+(?:номер\s+)?(?:юнит|unit|объект)|номер\s+юнит|which apartment (?:number|code)|confirm.{0,20}unit|подтверд\w*.{0,20}(?:юнит|объект)/i,
-  },
-  {
-    field: 'area',
-    has: (s) => Array.isArray(s.area) && s.area.length > 0,
-    re: /(?:what|which)\s+(?:area|district)|preferred area|какой\s+район|в каком районе|confirm.{0,20}(?:area|district|район)|подтверд\w*.{0,20}район/i,
-  },
-];
+import { isCatalogUnitConfirmed, namedUnitFromDialog } from './scenarios.js';
+import { emptySearchHandoffDue, extractApartmentIdsFromUrl, extractHttpUrls, upcomingClientMoveInDate } from './searchApartment.js';
+import { apartmentTypeFromRooms, isSharingSearchIntent, roomsFromCatalogType } from './types.js';
+import { clientIntentFlag, clientKbQuestion, clientLanguageSwitch } from './clientIntent.js';
+import olBotConfig from '../config/ol-bot.js';
+import {
+  classifiedAskedKnownFields,
+  classifiedAskedQualifyFields,
+  classifiedBotReplyActs,
+  classifyBotReplyForText,
+  prepareAskedQualifyGuard,
+  prepareLastAskedQualifyFields,
+} from './askedQualifyFields.js';
 
 /** Apartment type downgrade order for out_of_budget (rooms codes). */
 export const OOB_TYPE_LADDER = [3, 2, 1, 0];
@@ -133,6 +60,7 @@ export function oobSharingAskDue(state) {
     return false;
   }
   if (!oobApartmentLadderExhausted(state)) return false;
+  if (state.extras?.oobRoomsOffered) return false;
   const roomIntent = (state.types || []).some((t) => Number(t) === 10 || Number(t) === 11)
     || isSharingSearchIntent(state);
   if (roomIntent) return false;
@@ -147,10 +75,8 @@ export function oobSharingAskDue(state) {
  * @param {string} text
  * @returns {boolean}
  */
-export function looksLikeOobSharingAsk(text) {
-  return /coliving|co-living|sharing|shared apartment|room in a|single room|ensuite|коливинг|шеринг|комнат/i.test(
-    String(text || ''),
-  );
+export function looksLikeOobSharingAsk(state, text) {
+  return classifiedBotReplyActs(state, text).oobSharingAsk;
 }
 
 /**
@@ -199,15 +125,7 @@ export function oobCloseDue(state) {
 export function oobLeaveGate(state) {
   const oob = state.activeScenario === 'out_of_budget' || state.category === 'out_of_budget';
   if (!oob) return null;
-  const lines = Array.isArray(state.transcript) ? state.transcript : [];
-  let lastUser = '';
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    if (String(lines[i]).startsWith('User: ')) {
-      lastUser = String(lines[i]).slice(6);
-      break;
-    }
-  }
-  if (wantsOperator(lastUser)) return null;
+  if (clientIntentFlag(state, 'wantsOperator')) return null;
   if (!state.extras?.oobMinQuoted) {
     return {
       ok: false,
@@ -292,10 +210,15 @@ export function oobLeaveGate(state) {
  */
 export function sharingLeaveGate(state, leaveReason = null) {
   void leaveReason;
-  const sharing = state.activeScenario === 'sharing' || state.category === 'sharing';
-  if (!sharing) return null;
-  // Same leave rules as private_apartment: handoffSearchGate / operator intent — not early specialist.
-  return null;
+  if (!state?.extras?.sharingMultiResidentHandoff) return null;
+  if (clientIntentFlag(state, 'wantsOperator') || clientIntentFlag(state, 'wantsBooking')) return null;
+  return {
+    ok: false,
+    blocked: true,
+    error: 'occupancy_choice_required',
+    agentInstruction:
+      'Show the catalog options and ask which one the client wants. Say that a manager will confirm whether the chosen options are available for this number of people. Do not leave_chat until the client asks for a viewing, booking, or a human.',
+  };
 }
 
 /**
@@ -319,18 +242,11 @@ export function unitFitLeaveGate(state) {
     };
   }
   if (quote.fitsMoveIn !== false) return null;
-  const lines = Array.isArray(state.transcript) ? state.transcript : [];
-  let lastUser = '';
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    if (String(lines[i]).startsWith('User: ')) {
-      lastUser = String(lines[i]).slice(6);
-      break;
-    }
-  }
-  if (wantsOperator(lastUser) || wantsBookingHandoff(lastUser)) return null;
   if (
-    /\b(other|another)\s+(unit|option|apartment|room|variant)|друг(ой|ие|ую)\s+вариант|альтернатив|другие вариант|else\s+(please|options?)/i
-      .test(lastUser)
+    clientIntentFlag(state, 'wantsOperator')
+    || clientIntentFlag(state, 'wantsBooking')
+    || clientIntentFlag(state, 'moreOptions')
+    || clientIntentFlag(state, 'offerReject')
   ) {
     return null;
   }
@@ -350,10 +266,8 @@ export function unitFitLeaveGate(state) {
  * @param {string} text
  * @returns {boolean}
  */
-export function hasFalseFitClaim(text) {
-  const parts = String(text || '').split(/(?<=[.!?…])(?:\s+|$)/).filter(Boolean);
-  const chunks = parts.length ? parts : [String(text || '')];
-  return chunks.some((s) => FALSE_FIT_RE.test(s) && !FALSE_FIT_NEG_RE.test(s));
+export function hasFalseFitClaim(state, text) {
+  return classifiedBotReplyActs(state, text).falseFit;
 }
 
 /**
@@ -362,18 +276,16 @@ export function hasFalseFitClaim(text) {
  * @param {string} text
  * @returns {boolean}
  */
-export function hasFalsePeriodClaim(text) {
-  const parts = String(text || '').split(/(?<=[.!?…])(?:\s+|$)/).filter(Boolean);
-  const chunks = parts.length ? parts : [String(text || '')];
-  return chunks.some((s) => FALSE_PERIOD_CLAIM_RE.test(s) && !FALSE_FIT_NEG_RE.test(s));
+export function hasFalsePeriodClaim(state, text) {
+  return classifiedBotReplyActs(state, text).falsePeriod;
 }
 
 /**
  * @param {string} text
  * @returns {boolean}
  */
-export function looksLikeGoodbye(text) {
-  return GOODBYE_RE.test(String(text || ''));
+export function looksLikeGoodbye(state, text) {
+  return classifiedBotReplyActs(state, text).goodbye;
 }
 
 /**
@@ -388,24 +300,29 @@ export function nonTargetTurnShouldLeave(state, sentAnswers) {
   return Boolean(nt && Array.isArray(sentAnswers) && sentAnswers.some((a) => String(a || '').trim()));
 }
 
-export { looksLikeOfferReject, hasOfferRejectReason } from './reply.js';
-
 /**
  * Non-target leave requires a goodbye already sent this turn or just before.
  *
  * @param {import('./state.js').DialogState} state
  * @param {{ pendingAnswers?: string[] }|null|undefined} runtime
- * @returns {null|{ ok: false, blocked: true, error: string, agentInstruction: string }}
+ * @param {string} [candidateText]
+ * @returns {Promise<null|{ ok: false, blocked: true, error: string, agentInstruction: string }>}
  */
-export function nonTargetGoodbyeGate(state, runtime = null) {
+export async function nonTargetGoodbyeGate(state, runtime = null, candidateText = '') {
   const nt = state.activeScenario === 'non_target' || state.category === 'non_target';
   if (!nt) return null;
-  const pending = (runtime?.pendingAnswers || []).join('\n');
-  if (looksLikeGoodbye(pending)) return null;
+  const pending = [candidateText, ...(runtime?.pendingAnswers || [])].map((item) => String(item || '').trim()).filter(Boolean);
+  for (const item of pending) {
+    await classifyBotReplyForText(state, item);
+    if (looksLikeGoodbye(state, item)) return null;
+  }
   const lines = Array.isArray(state.transcript) ? state.transcript : [];
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = String(lines[i] || '');
-    if (line.startsWith('Bot: ') && looksLikeGoodbye(line.slice(5))) return null;
+    if (line.startsWith('Bot: ')) {
+      await classifyBotReplyForText(state, line.slice(5));
+      if (looksLikeGoodbye(state, line.slice(5))) return null;
+    }
     if (line.startsWith('User: ')) break;
   }
   const lang = state.language === 'ru'
@@ -428,22 +345,8 @@ export function nonTargetGoodbyeGate(state, runtime = null) {
  * @param {string} text
  * @returns {'en'|'ru'|'yue'|null}
  */
-export function explicitLanguageSwitch(text) {
-  const t = String(text || '');
-  if (/(?:english\s+please|in\s+english|speak\s+english|switch to english|на английск)/i.test(t)) {
-    return 'en';
-  }
-  if (/(?:на\s+русском|по[- ]?русски|russian\s+please|speak\s+russian|switch to russian)/i.test(t)) {
-    return 'ru';
-  }
-  if (
-    /(?:cantonese|in\s+cantonese|speak\s+cantonese|switch to cantonese|广东话|廣東話|粤语|粵語|用中文|繁體中文|中文\s*please)/i.test(
-      t,
-    )
-  ) {
-    return 'yue';
-  }
-  return null;
+export function explicitLanguageSwitch(state) {
+  return clientLanguageSwitch(state);
 }
 
 /**
@@ -452,12 +355,8 @@ export function explicitLanguageSwitch(text) {
  * @param {string} text
  * @returns {boolean}
  */
-export function isWaitOnlyReply(text) {
-  const t = String(text || '').trim();
-  if (!t || /https?:\/\//i.test(t) || t.length >= 120) return false;
-  if (!WAIT_PHRASE_RE.test(t)) return false;
-  const stripped = t.replace(WAIT_PHRASE_RE, '').replace(/[.!,…?\s]+/g, '').trim();
-  return stripped.length < 8;
+export function isWaitOnlyReply(state, text) {
+  return classifiedBotReplyActs(state, text).waitOnly;
 }
 
 /**
@@ -465,11 +364,20 @@ export function isWaitOnlyReply(text) {
  * @param {string} text
  * @returns {string|null}
  */
-export function detectKnownFieldReask(state, text) {
-  const t = String(text || '');
-  if (!t.includes('?') && !/[?？]/.test(t)) return null;
-  for (const row of REASK_PATTERNS) {
-    if (row.has(state) && row.re.test(t)) return row.field;
+export async function detectKnownFieldReask(state, text) {
+  await classifyBotReplyForText(state, text);
+  const asked = classifiedAskedKnownFields(state, text);
+  const known = {
+    period: Number(state.period) > 0,
+    budget: Number(state.budget) > 0,
+    move_in: Boolean(state.routingMoveInDate || state.savedMoveInDate || state.extras?.days_to_checkin != null),
+    type: Boolean(state.apartmentType) || (Array.isArray(state.types) && state.types.length > 0),
+    residents: Boolean(state.residents),
+    unit: Boolean(state.unitNumber),
+    area: Array.isArray(state.area) && state.area.length > 0,
+  };
+  for (const field of asked) {
+    if (known[field]) return field;
   }
   return null;
 }
@@ -517,11 +425,12 @@ export function countMissingCoreQualify(state) {
  *
  * @param {import('./state.js').DialogState} state
  * @param {number} userTurns
- * @param {{ budget?: boolean, period?: boolean, move_in?: boolean, type?: boolean }|null|undefined} slotsBefore
- * @param {{ budget?: boolean, period?: boolean, move_in?: boolean, type?: boolean }|null|undefined} slotsAfter
+ * @param {{ budget?: boolean|number, period?: boolean|number, move_in?: boolean|string, type?: boolean|string, area?: string[], budgetValue?: number, periodValue?: number, moveInValue?: string, typeValue?: string, guests?: number }|null|undefined} slotsBefore
+ * @param {{ budget?: boolean|number, period?: boolean|number, move_in?: boolean|string, type?: boolean|string, area?: string[], budgetValue?: number, periodValue?: number, moveInValue?: string, typeValue?: string, guests?: number }|null|undefined} slotsAfter
  * @returns {boolean}
  */
-export function unansweredQualifyFlexDue(state, userTurns, slotsBefore, slotsAfter) {
+export async function unansweredQualifyFlexDue(state, userTurns, slotsBefore, slotsAfter, lastBotText = '') {
+  if (lastBotText) await classifyBotReplyForText(state, lastBotText);
   if (Number(userTurns) < 2) return false;
   const scenario = String(state?.activeScenario || state?.category || '');
   if (['non_target', 'short_term', 'postponed', 'ejari', 'corporate_accommodation'].includes(scenario)) {
@@ -533,13 +442,138 @@ export function unansweredQualifyFlexDue(state, userTurns, slotsBefore, slotsAft
     return false;
   }
   if (state?.extras?.qualifyRefused) return false;
+  if (lastBotAskedForUnit(state, lastBotText)) return false;
   const botAsked = Boolean(state?.extras?.qualifyAsked)
     || (Array.isArray(state?.transcript) && state.transcript.some((line) => String(line).startsWith('Bot: ')));
   if (!botAsked) return false;
+  if (!qualifySlotsChanged(slotsBefore, slotsAfter)) return true;
+  return qualifySearchFilterChanged(slotsBefore, slotsAfter)
+    && lastBotShowedCatalogOptions(state, lastBotText);
+}
+
+/**
+ * Last bot message already showed catalog or flex options.
+ *
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function lastBotShowedCatalogOptions(state, text) {
+  if (/\/tproduct\//i.test(String(text || ''))) return true;
+  return classifiedBotReplyActs(state, text).showedCatalog;
+}
+
+/**
+ * Last bot question asked for a unit name, number, or catalog link.
+ *
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function lastBotAskedForUnit(state, text) {
+  return classifiedAskedKnownFields(state, text).includes('unit');
+}
+
+/**
+ * Classified empty-search reply matches the catalog-proven probe.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {string} text
+ * @param {{ kind?: string }|null|undefined} probe
+ * @returns {boolean}
+ */
+function emptySearchAnswerMatchesClassified(state, text, probe) {
+  const acts = classifiedBotReplyActs(state, text);
+  const body = String(text || '');
+  if (!probe?.kind) return !acts.flexAsk;
+  if (acts.offersCatalog || acts.showedCatalog) return true;
+  if (acts.flexAsk && acts.flexAsk !== probe.kind) return false;
+  if (acts.flexAsk === probe.kind) return true;
+  if (probe.kind === 'move_in' && probe.moveIn && body.includes(String(probe.moveIn))) return true;
+  if (probe.kind === 'period' && Number(probe.period) > 0) {
+    return new RegExp(`(?:^|[^\\d])${Number(probe.period)}(?:[^\\d]|$)`).test(body);
+  }
+  if (probe.kind === 'budget') {
+    const amount = Number(probe.budget || probe.minPrice);
+    return amount > 0 && body.includes(String(amount));
+  }
+  return acts.roomPush || /\/tproduct\//i.test(body);
+}
+
+/**
+ * Client asked a knowledge-base question that the reply must answer first.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {string} reply
+ * @returns {string|null}
+ */
+function unansweredClientKbQuestion(state, reply) {
+  const asked = clientKbQuestion(state);
+  if (!asked) return null;
+  const answered = classifiedBotReplyActs(state, reply).kbAnswered;
+  if (answered.includes(asked)) return null;
+  if (asked === 'long_stay') {
+    return 'Answer the long-stay question first from memory: stays can be 1 to 12 months. Then ask the next missing qualify field.';
+  }
+  if (asked === 'whatsapp') {
+    return 'Answer the WhatsApp question first. This is a rental dialog, not non_target. Then continue the active offer or ask the next missing qualify field.';
+  }
+  return 'Answer the discount question first from memory, then ask the next missing qualify field.';
+}
+
+/**
+ * Area or already saved budget changed while the other qualify slots stayed the same.
+ *
+ * @param {{ area?: string[], budgetValue?: number, moveInValue?: string, periodValue?: number, typeValue?: string, guests?: number }|null|undefined} slotsBefore
+ * @param {{ area?: string[], budgetValue?: number, moveInValue?: string, periodValue?: number, typeValue?: string, guests?: number }|null|undefined} slotsAfter
+ * @returns {boolean}
+ */
+function qualifySearchFilterChanged(slotsBefore, slotsAfter) {
   const before = slotsBefore || {};
   const after = slotsAfter || {};
-  const filled = ['move_in', 'period', 'budget', 'type'].some((key) => !before[key] && after[key]);
-  return !filled;
+  const sameCore = ['moveInValue', 'periodValue', 'typeValue', 'guests'].every(
+    (key) => qualifySlotFingerprint(before[key]) === qualifySlotFingerprint(after[key]),
+  );
+  if (!sameCore) return false;
+  const areaChanged = qualifySlotFingerprint(before.area) !== qualifySlotFingerprint(after.area);
+  const budgetRefined = Number(before.budgetValue) > 0
+    && qualifySlotFingerprint(before.budgetValue) !== qualifySlotFingerprint(after.budgetValue);
+  return areaChanged || budgetRefined;
+}
+
+/**
+ * Stable fingerprint for a qualify snapshot field.
+ *
+ * @param {unknown} value
+ * @returns {string}
+ */
+function qualifySlotFingerprint(value) {
+  if (Array.isArray(value)) return value.map(String).filter(Boolean).join('|');
+  if (value === true) return '1';
+  if (value === false || value == null || value === '' || value === 0) return '';
+  return String(value);
+}
+
+/**
+ * True when the latest client turn filled or changed a qualify slot.
+ *
+ * @param {{ budget?: boolean|number, period?: boolean|number, move_in?: boolean|string, type?: boolean|string, area?: string[], budgetValue?: number, periodValue?: number, moveInValue?: string, typeValue?: string, guests?: number }|null|undefined} slotsBefore
+ * @param {{ budget?: boolean|number, period?: boolean|number, move_in?: boolean|string, type?: boolean|string, area?: string[], budgetValue?: number, periodValue?: number, moveInValue?: string, typeValue?: string, guests?: number }|null|undefined} slotsAfter
+ * @returns {boolean}
+ */
+export function qualifySlotsChanged(slotsBefore, slotsAfter) {
+  const before = slotsBefore || {};
+  const after = slotsAfter || {};
+  return [
+    'move_in',
+    'period',
+    'budget',
+    'type',
+    'area',
+    'moveInValue',
+    'periodValue',
+    'budgetValue',
+    'typeValue',
+    'guests',
+  ].some((key) => qualifySlotFingerprint(before[key]) !== qualifySlotFingerprint(after[key]));
 }
 
 /**
@@ -548,16 +582,8 @@ export function unansweredQualifyFlexDue(state, userTurns, slotsBefore, slotsAft
  * @param {string} text
  * @returns {boolean}
  */
-export function looksLikeQualifyRefusal(text) {
-  const t = String(text || '').trim().replace(/[.!?…,;:]+$/u, '').trim();
-  if (!t) return false;
-  return (
-    /^(?:i\s+)?(?:don['’]?t|do not)\s+know$/iu.test(t)
-    || /^(?:i\s+)?(?:won['’]?t|will not|prefer not to|rather not)\s+(?:say|tell|share)$/iu.test(t)
-    || /^(?:not sure|no idea|skip(?:\s+this)?)$/iu.test(t)
-    || /^(?:не\s+знаю|не\s+скажу|не\s+буду\s+(?:говорить|называть)|без\s+понятия)$/iu.test(t)
-    || /^(?:不知道|唔知|唔想講)$/u.test(t)
-  );
+export function looksLikeQualifyRefusal(state) {
+  return clientIntentFlag(state, 'qualifyRefusal');
 }
 
 /**
@@ -568,7 +594,8 @@ export function looksLikeQualifyRefusal(text) {
  * @returns {boolean}
  */
 export function qualifyRefusalDue(state, text) {
-  if (!looksLikeQualifyRefusal(text)) return false;
+  void text;
+  if (!looksLikeQualifyRefusal(state)) return false;
   if ((state?.shownLinks || []).length) return false;
   const scenario = String(state?.activeScenario || state?.category || '');
   if (['non_target', 'short_term', 'postponed', 'ejari', 'corporate_accommodation'].includes(scenario)) {
@@ -588,17 +615,8 @@ export function qualifyRefusalDue(state, text) {
  * @param {string} text
  * @returns {boolean}
  */
-export function looksLikeImageMention(text) {
-  const t = String(text || '');
-  if (/\b(?:send|show|share)\s+(?:me\s+)?(?:a\s+|an\s+|the\s+)?(?:photo|picture|image|pic)/i.test(t)) {
-    return false;
-  }
-  return (
-    /\b(?:i\s+)?(?:sent|send|attached|uploaded)\b.{0,24}\b(photo|photos|picture|pictures|image|images|screenshot|pic|pics)\b/i.test(t)
-    || /(?:^|[^\p{L}\p{N}])(?:отправил\p{L}*|прикрепил\p{L}*|скинул\p{L}*).{0,24}(?:фото|картинк\p{L}*|изображен\p{L}*|скрин\p{L}*)/iu.test(t)
-    || /\[\s*image\s*\]|attached (?:a |an )?(?:photo|image|picture)/i.test(t)
-    || /^(?:photo|picture|image|screenshot|фото)[\s!.]*$/i.test(t)
-  );
+export function looksLikeImageMention(state) {
+  return clientIntentFlag(state, 'imageMention');
 }
 
 /**
@@ -609,11 +627,11 @@ export function looksLikeImageMention(text) {
  */
 export function looksLikeNonCatalogLinkDump(text) {
   const t = String(text || '').trim();
-  const urls = t.match(/https?:\/\/[^\s)\]]+/gi) || [];
+  const urls = extractHttpUrls(t);
   if (!urls.length) return false;
   const allForeign = urls.every((u) => !/colife\.(?:hk|ae)|\/tproduct\//i.test(u));
   if (!allForeign) return false;
-  const rest = t.replace(/https?:\/\/[^\s)\]]+/gi, ' ').replace(/\s+/g, ' ').trim();
+  const rest = t.replace(/https?:\/\/[^\s)\]\[]+/gi, ' ').replace(/\s+/g, ' ').trim();
   return rest.length < 48;
 }
 
@@ -631,9 +649,25 @@ export function isLanguageMismatch(state, text) {
   const lat = (t.match(/[A-Za-z]/g) || []).length;
   const cjk = (t.match(/[\u3400-\u9FFF\uF900-\uFAFF]/g) || []).length;
   if (lang === 'ru') return cyr < 3 && (lat >= 6 || cjk >= 4);
-  if (lang === 'yue') return cjk < 2 && (lat >= 8 || cyr >= 5);
+  if (lang === 'yue') {
+    if (/[\uAC00-\uD7AF]/.test(t)) return true;
+    if (/[为这们吗么还对发后经过说请从与无关开门问见长东车书铜湾]/.test(t)) return true;
+    if (/您|什么|怎么|没有|这个|那个|我们|因为|所以|如果|现在|可以吗/.test(t)) return true;
+    return cjk < 2 && (lat >= 8 || cyr >= 5);
+  }
   if (lang === 'en') return lat < 3 && (cyr >= 5 || cjk >= 4);
   return false;
+}
+
+/**
+ * Qualify fields the model classified in a bot reply.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {string} text
+ * @returns {Array<'move_in'|'period'|'type'|'budget'>}
+ */
+export function qualifyFieldsAskedInText(state, text) {
+  return classifiedAskedQualifyFields(state, text);
 }
 
 /**
@@ -658,6 +692,87 @@ function lastBotNotice(state) {
 }
 
 /**
+ * Qualify field is still missing in dialog state.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {'move_in'|'period'|'type'|'budget'} field
+ * @returns {boolean}
+ */
+function qualifyFieldMissing(state, field) {
+  if (field === 'move_in') {
+    return !(state?.routingMoveInDate || state?.savedMoveInDate || state?.extras?.days_to_checkin != null);
+  }
+  if (field === 'period') return !(Number(state?.period) >= 1);
+  if (field === 'type') {
+    return !(
+      state?.apartmentType
+      || (Array.isArray(state?.types) && state.types.length > 0)
+      || isCatalogUnitConfirmed(state)
+    );
+  }
+  if (field === 'budget') return !(Number(state?.budget) > 0);
+  return false;
+}
+
+/**
+ * Still-missing qualify fields asked in the previous bot message.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @returns {Array<'move_in'|'period'|'type'|'budget'>}
+ */
+export function lastAskedMissingQualifyFields(state) {
+  return qualifyFieldsAskedInText(state, lastBotNotice(state)).filter((field) => qualifyFieldMissing(state, field));
+}
+
+/**
+ * Current reply repeats a still-missing qualify question from the previous bot message.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {string} text
+ * @returns {Array<'move_in'|'period'|'type'|'budget'>}
+ */
+export function repeatedUnansweredQualifyFields(state, text) {
+  const t = String(text || '');
+  const acts = classifiedBotReplyActs(state, t);
+  if (
+    /\/tproduct\//i.test(t)
+    || acts.shortTermNotice
+    || acts.postponedNotice
+    || acts.goodbye
+  ) {
+    return [];
+  }
+  const lastAsked = new Set(lastAskedMissingQualifyFields(state));
+  if (!lastAsked.size) return [];
+  return qualifyFieldsAskedInText(state, t).filter((field) => lastAsked.has(field));
+}
+
+/**
+ * Next missing qualify notice that was not asked in the previous bot message.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @returns {Promise<'ask_move_in'|'ask_period'|'ask_type'|'ask_budget'|'continue_known'>}
+ */
+export async function nextUnrepeatedQualifyNoticeKey(state) {
+  await prepareLastAskedQualifyFields(state);
+  const preferred = nextMissingQualifyNoticeKey(state);
+  if (preferred === 'continue_known') return preferred;
+  const lastAsked = new Set(lastAskedMissingQualifyFields(state));
+  const order = [
+    ['ask_move_in', 'move_in'],
+    ['ask_period', 'period'],
+    ['ask_type', 'type'],
+    ['ask_budget', 'budget'],
+  ];
+  const preferredField = order.find((row) => row[0] === preferred)?.[1];
+  if (preferredField && !lastAsked.has(preferredField)) return preferred;
+  for (const [key, field] of order) {
+    if (qualifyFieldMissing(state, field) && !lastAsked.has(field)) return key;
+  }
+  return 'continue_known';
+}
+
+/**
  * True when every returned search option is priced above the saved client budget.
  *
  * @param {import('./state.js').DialogState} state
@@ -675,27 +790,188 @@ export function searchBatchAllAboveBudget(state, runtime) {
 }
 
 /**
+ * True when at least one returned search option is priced above the saved client budget.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {{ lastSearchApartments?: object[] }|null|undefined} runtime
+ * @returns {boolean}
+ */
+export function searchBatchSomeAboveBudget(state, runtime) {
+  const budget = Number(state?.budget);
+  const rows = Array.isArray(runtime?.lastSearchApartments) ? runtime.lastSearchApartments : [];
+  if (!(budget > 0) || !rows.length) return false;
+  return rows.some((row) => {
+    const price = Number(row?.apartment?.priceForPeriod ?? row?.apartment?.price);
+    return Number.isFinite(price) && price > budget;
+  });
+}
+
+/**
+ * True when the shown batch includes an in-budget option of a type the client did not request.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {{ lastSearchApartments?: object[] }|null|undefined} runtime
+ * @returns {boolean}
+ */
+export function searchBatchHasInRangeOtherType(state, runtime) {
+  const budget = Number(state?.budget);
+  const requested = new Set((state?.types || []).map(Number).filter((n) => Number.isFinite(n)));
+  const rows = Array.isArray(runtime?.lastSearchApartments) ? runtime.lastSearchApartments : [];
+  if (!(budget > 0) || !requested.size || !rows.length) return false;
+  return rows.some((row) => {
+    const price = Number(row?.apartment?.priceForPeriod ?? row?.apartment?.price);
+    const code = roomsFromCatalogType(row?.apartment?.type);
+    return Number.isFinite(price) && price <= budget && code != null && !requested.has(code);
+  });
+}
+
+/**
+ * True when the last search already returned a Single/Ensuite room.
+ *
+ * @param {{ lastSearchApartments?: object[] }|null|undefined} runtime
+ * @returns {boolean}
+ */
+export function searchBatchShowsRooms(runtime) {
+  const rows = Array.isArray(runtime?.lastSearchApartments) ? runtime.lastSearchApartments : [];
+  return rows.some((row) => {
+    const code = roomsFromCatalogType(row?.apartment?.type);
+    return code === 10 || code === 11;
+  });
+}
+
+/**
+ * True when every above-budget shown price is within the slight over-budget cap.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {{ lastSearchApartments?: object[] }|null|undefined} runtime
+ * @returns {boolean}
+ */
+export function searchBatchSlightlyAboveBudget(state, runtime) {
+  const budget = Number(state?.budget);
+  const rows = Array.isArray(runtime?.lastSearchApartments) ? runtime.lastSearchApartments : [];
+  if (!(budget > 0) || !rows.length) return false;
+  const cap = budget * Number(olBotConfig.search.slightOverBudget);
+  const above = rows
+    .map((row) => Number(row?.apartment?.priceForPeriod ?? row?.apartment?.price))
+    .filter((price) => Number.isFinite(price) && price > budget);
+  return above.length > 0 && above.every((price) => price <= cap);
+}
+
+/**
+ * True when the client reply already lists catalog units.
+ *
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function replyShowsCatalog(text) {
+  const body = String(text || '');
+  return /\/tproduct\//i.test(body) || /colife\.(?:hk|ae)\//i.test(body);
+}
+
+/**
  * Client caption when the first batch is only options above the requested budget.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {number} count
+ * @param {{ lastSearchApartments?: object[] }|null|undefined} [runtime]
+ * @returns {string}
+ */
+export function overBudgetOfferCaption(state, count, runtime = null) {
+  const many = Number(count) !== 1;
+  const slight = searchBatchSlightlyAboveBudget(state, runtime);
+  if (state?.language === 'ru') {
+    if (slight) {
+      return many
+        ? 'Могу предложить варианты немного выше бюджета. Ниже цена и короткое описание. Как вам такие варианты?'
+        : 'Могу предложить варианты немного выше бюджета. Ниже цена и короткое описание. Как вам такой вариант?';
+    }
+    return many
+      ? 'Могу предложить варианты выше бюджета. Ниже цена и короткое описание. Как вам такие варианты?'
+      : 'Могу предложить вариант выше бюджета. Ниже цена и короткое описание. Как вам такой вариант?';
+  }
+  if (state?.language === 'yue') {
+    if (slight) {
+      return many
+        ? '可以提供稍高於預算的選擇。以下是價錢和簡短介紹。這些選擇可以嗎？'
+        : '可以提供稍高於預算的選擇。以下是價錢和簡短介紹。這個選擇可以嗎？';
+    }
+    return many
+      ? '可以提供高於預算的選擇。以下是價錢和簡短介紹。這些選擇可以嗎？'
+      : '可以提供高於預算的選擇。以下是價錢和簡短介紹。這個選擇可以嗎？';
+  }
+  if (slight) {
+    return many
+      ? 'I can offer options slightly above your budget. Below are the price and a short description. How do these options look to you?'
+      : 'I can offer an option slightly above your budget. Below are the price and a short description. How does this option look to you?';
+  }
+  return many
+    ? 'I can offer options above your budget. Below are the price and a short description. How do these options look to you?'
+    : 'I can offer an option above your budget. Below are the price and a short description. How does this option look to you?';
+}
+
+/**
+ * Client caption when requested type is above budget and another type fits the range.
  *
  * @param {import('./state.js').DialogState} state
  * @param {number} count
  * @returns {string}
  */
-export function overBudgetOfferCaption(state, count) {
+export function budgetOrTypeOfferCaption(state, count) {
   const many = Number(count) !== 1;
   if (state?.language === 'ru') {
     return many
-      ? 'Могу предложить варианты немного выше бюджета. Ниже цена и короткое описание. Как вам такие варианты?'
-      : 'Могу предложить варианты немного выше бюджета. Ниже цена и короткое описание. Как вам такой вариант?';
+      ? 'Под ваш бюджет исходного типа нет. Могу предложить варианты дороже и другой тип в вашем диапазоне. Ниже цена и короткое описание. Как вам такие варианты?'
+      : 'Под ваш бюджет исходного типа нет. Могу предложить вариант дороже или другой тип в вашем диапазоне. Ниже цена и короткое описание. Как вам такой вариант?';
   }
   if (state?.language === 'yue') {
     return many
-      ? '可以提供稍高於預算的選擇。以下是價錢和簡短介紹。這些選擇可以嗎？'
-      : '可以提供稍高於預算的選擇。以下是價錢和簡短介紹。這個選擇可以嗎？';
+      ? '你預算之內冇原本類型。可以提供較貴的選擇，同埋預算之內的其他類型。以下是價錢和簡短介紹。這些選擇可以嗎？'
+      : '你預算之內冇原本類型。可以提供較貴的選擇，或者其他預算之內的類型。以下是價錢和簡短介紹。這個選擇可以嗎？';
   }
   return many
-    ? 'I can offer options slightly above your budget. Below are the price and a short description. How do these options look to you?'
-    : 'I can offer an option slightly above your budget. Below are the price and a short description. How does this option look to you?';
+    ? 'Nothing of the requested type fits your budget. I can offer more expensive options and another type within your range. Below are the price and a short description. How do these options look to you?'
+    : 'Nothing of the requested type fits your budget. I can offer a more expensive option or another type within your range. Below are the price and a short description. How does this option look to you?';
+}
+
+/**
+ * Client caption when the shown batch mixes in-budget and above-budget options.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {number} count
+ * @param {{ lastSearchApartments?: object[] }|null|undefined} [runtime]
+ * @returns {string}
+ */
+export function mixedBudgetOfferCaption(state, count, runtime = null) {
+  const many = Number(count) !== 1;
+  const slight = searchBatchSlightlyAboveBudget(state, runtime);
+  if (state?.language === 'ru') {
+    if (slight) {
+      return many
+        ? 'Часть вариантов немного выше бюджета. Ниже цена и короткое описание. Как вам такие варианты?'
+        : 'Этот вариант немного выше бюджета. Ниже цена и короткое описание. Как вам такой вариант?';
+    }
+    return many
+      ? 'Часть вариантов выше бюджета. Ниже цена и короткое описание. Как вам такие варианты?'
+      : 'Этот вариант выше бюджета. Ниже цена и короткое описание. Как вам такой вариант?';
+  }
+  if (state?.language === 'yue') {
+    if (slight) {
+      return many
+        ? '部分選擇稍高於預算。以下是價錢和簡短介紹。這些選擇可以嗎？'
+        : '這個選擇稍高於預算。以下是價錢和簡短介紹。這個選擇可以嗎？';
+    }
+    return many
+      ? '部分選擇高於預算。以下是價錢和簡短介紹。這些選擇可以嗎？'
+      : '這個選擇高於預算。以下是價錢和簡短介紹。這個選擇可以嗎？';
+  }
+  if (slight) {
+    return many
+      ? 'Some of these options are slightly above your budget. Below are the price and a short description. How do these options look to you?'
+      : 'This option is slightly above your budget. Below are the price and a short description. How does this option look to you?';
+  }
+  return many
+    ? 'Some of these options are above your budget. Below are the price and a short description. How do these options look to you?'
+    : 'This option is above your budget. Below are the price and a short description. How does this option look to you?';
 }
 
 /**
@@ -715,7 +991,7 @@ export function ensureOverBudgetOfferCaption(text, state, runtime) {
  *
  * @param {import('./state.js').DialogState} state
  * @param {{ lastSearchApartments?: object[] }|null|undefined} runtime
- * @returns {'period'|'move_in'|'type'|'budget'|null}
+ * @returns {'period'|'move_in'|'type'|'budget'|'budget_mixed'|'budget_or_type'|null}
  */
 export function catalogOfferCaptionKind(state, runtime) {
   const shown = Number(runtime?.lastSearchCount) || (runtime?.lastSearchApartments || []).length;
@@ -724,7 +1000,12 @@ export function catalogOfferCaptionKind(state, runtime) {
   if (offered === 'period' || offered === 'move_in' || offered === 'type' || offered === 'budget') {
     return offered;
   }
+  if (searchBatchHasInRangeOtherType(state, runtime) && searchBatchSomeAboveBudget(state, runtime)) {
+    return 'budget_or_type';
+  }
+  if (searchBatchHasInRangeOtherType(state, runtime)) return 'type';
   if (searchBatchAllAboveBudget(state, runtime)) return 'budget';
+  if (searchBatchSomeAboveBudget(state, runtime)) return 'budget_mixed';
   return null;
 }
 
@@ -732,12 +1013,15 @@ export function catalogOfferCaptionKind(state, runtime) {
  * Client caption for closest stay/date/type/budget alternatives.
  *
  * @param {import('./state.js').DialogState} state
- * @param {'period'|'move_in'|'type'|'budget'} kind
+ * @param {'period'|'move_in'|'type'|'budget'|'budget_mixed'|'budget_or_type'} kind
  * @param {number} count
+ * @param {{ lastSearchApartments?: object[] }|null|undefined} [runtime]
  * @returns {string}
  */
-export function catalogOfferCaption(state, kind, count) {
-  if (kind === 'budget') return overBudgetOfferCaption(state, count);
+export function catalogOfferCaption(state, kind, count, runtime = null) {
+  if (kind === 'budget') return overBudgetOfferCaption(state, count, runtime);
+  if (kind === 'budget_mixed') return mixedBudgetOfferCaption(state, count, runtime);
+  if (kind === 'budget_or_type') return budgetOrTypeOfferCaption(state, count);
   const many = Number(count) !== 1;
   const offered = state?.extras?.emptySearchOffered || {};
   const stayBitRu = kind === 'type' && Number(offered.period) > 0 ? ` и сроком ${offered.period} мес.` : '';
@@ -789,6 +1073,36 @@ export function catalogOfferCaption(state, kind, count) {
 }
 
 /**
+ * Drop the caption closing question so the listing stays before one final ask.
+ *
+ * @param {string} caption
+ * @returns {string}
+ */
+function catalogCaptionStatement(caption) {
+  return String(caption || '')
+    .replace(/\s*(?:Как вам так(?:ой|ие) вариант(?:ы)?\?|這些選擇可以嗎？|這個選擇可以嗎？|How do(?:es)? (?:these options|this option) look to you\?)\s*$/u, '')
+    .trim();
+}
+
+/**
+ * One closing question after a catalog listing.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {number} count
+ * @returns {string}
+ */
+function catalogOfferClosingQuestion(state, count) {
+  const many = Number(count) !== 1;
+  if (state?.language === 'ru') {
+    return many ? 'Как вам такие варианты?' : 'Как вам такой вариант?';
+  }
+  if (state?.language === 'yue') {
+    return many ? '這些選擇可以嗎？' : '這個選擇可以嗎？';
+  }
+  return many ? 'How do these options look to you?' : 'How does this option look to you?';
+}
+
+/**
  * Ensure the client reply opens with the closest-offer caption.
  *
  * @param {string} text
@@ -800,9 +1114,47 @@ export function ensureCatalogOfferCaption(text, state, runtime) {
   const body = String(text || '').trim();
   const kind = catalogOfferCaptionKind(state, runtime);
   if (!kind) return body;
-  if (OFFER_CAPTION_RE[kind]?.test(body)) return body;
   const count = Number(runtime?.lastSearchCount) || (runtime?.lastSearchApartments || []).length;
-  return `${catalogOfferCaption(state, kind, count)}\n${body}`.trim();
+  const required = catalogCaptionStatement(catalogOfferCaption(state, kind, count, runtime));
+  let next = catalogCaptionPresent(body, required) ? body : `${required}\n${body}`.trim();
+  if (
+    kind !== 'budget'
+    && kind !== 'budget_mixed'
+    && kind !== 'budget_or_type'
+    && searchBatchAllAboveBudget(state, runtime)
+    && !catalogCaptionPresent(next, catalogCaptionStatement(overBudgetOfferCaption(state, count, runtime)))
+  ) {
+    next = `${catalogCaptionStatement(overBudgetOfferCaption(state, count, runtime))}\n${next}`.trim();
+  } else if (
+    kind !== 'budget'
+    && kind !== 'budget_mixed'
+    && kind !== 'budget_or_type'
+    && searchBatchSomeAboveBudget(state, runtime)
+    && !catalogCaptionPresent(next, catalogCaptionStatement(mixedBudgetOfferCaption(state, count, runtime)))
+    && !catalogCaptionPresent(next, catalogCaptionStatement(overBudgetOfferCaption(state, count, runtime)))
+  ) {
+    next = `${catalogCaptionStatement(mixedBudgetOfferCaption(state, count, runtime))}\n${next}`.trim();
+  }
+  if (replyShowsCatalog(next) && !/[?？]/.test(next)) {
+    next = `${next}\n${catalogOfferClosingQuestion(state, count)}`.trim();
+  }
+  return next;
+}
+
+/**
+ * True when the reply already contains the required catalog caption.
+ *
+ * @param {string} body
+ * @param {string} caption
+ * @returns {boolean}
+ */
+function catalogCaptionPresent(body, caption) {
+  const text = String(body || '');
+  const required = String(caption || '').trim();
+  if (!required) return true;
+  if (text.includes(required)) return true;
+  const head = required.split(/[.!?。]/)[0].trim();
+  return Boolean(head) && text.includes(head);
 }
 
 /**
@@ -811,9 +1163,9 @@ export function ensureCatalogOfferCaption(text, state, runtime) {
  * @param {import('./state.js').DialogState} state
  * @param {string} text
  * @param {{ searchedThisTurn?: boolean, lastSearchCount?: number, lastSearchApartments?: object[], emptySearchLadderDone?: boolean, lastSearchResult?: { apartments?: object[] } }|null|undefined} runtime
- * @returns {{ ok: true, text: string }|{ ok: false, blocked: true, error: string, agentInstruction: string }}
+ * @returns {Promise<{ ok: true, text: string }|{ ok: false, blocked: true, error: string, agentInstruction: string }>}
  */
-export function guardMakeAnswer(state, text, runtime = null) {
+export async function guardMakeAnswer(state, text, runtime = null) {
   let t = String(text || '').trim();
   if (!t) {
     return {
@@ -824,7 +1176,39 @@ export function guardMakeAnswer(state, text, runtime = null) {
     };
   }
 
-  if (isWaitOnlyReply(t)) {
+  if (/previous response was blocked|occupancy logic requirement/i.test(t)) {
+    return {
+      ok: false,
+      blocked: true,
+      error: 'internal_retry_leak',
+      agentInstruction:
+        'Do not mention blocked replies or internal rules. Send only the client-facing catalog options and the next question.',
+    };
+  }
+
+  try {
+    await prepareAskedQualifyGuard(state, t);
+  } catch (err) {
+    return {
+      ok: false,
+      blocked: true,
+      error: 'asked_fields_classify_failed',
+      agentInstruction:
+        'Could not classify which qualify fields this reply asks. Call make_answer again with a concrete client reply.',
+    };
+  }
+
+  const kbMiss = unansweredClientKbQuestion(state, t);
+  if (kbMiss) {
+    return {
+      ok: false,
+      blocked: true,
+      error: 'kb_question_unanswered',
+      agentInstruction: kbMiss,
+    };
+  }
+
+  if (isWaitOnlyReply(state, t)) {
     return {
       ok: false,
       blocked: true,
@@ -834,7 +1218,7 @@ export function guardMakeAnswer(state, text, runtime = null) {
     };
   }
 
-  if (BOT_SELF_BOOK_RE.test(t)) {
+  if (classifiedBotReplyActs(state, t).selfBook) {
     return {
       ok: false,
       blocked: true,
@@ -858,10 +1242,23 @@ export function guardMakeAnswer(state, text, runtime = null) {
     };
   }
 
-  t = ensureCatalogOfferCaption(t, state, runtime);
+  if (replyShowsCatalog(t)) {
+    t = ensureCatalogOfferCaption(t, state, runtime);
+  }
+  try {
+    await prepareAskedQualifyGuard(state, t);
+  } catch (err) {
+    return {
+      ok: false,
+      blocked: true,
+      error: 'asked_fields_classify_failed',
+      agentInstruction:
+        'Could not classify which qualify fields this reply asks. Call make_answer again with a concrete client reply.',
+    };
+  }
 
   if (
-    /already booked|is (?:already )?booked|unit .{0,40}(?:booked|unavailable)|забронирован|юнит .{0,40}недоступ/i.test(t)
+    classifiedBotReplyActs(state, t).unitUnavailable
     && (state.unitLookupStatus !== 'not_found' || !namedUnitFromDialog(state))
   ) {
     return {
@@ -874,7 +1271,8 @@ export function guardMakeAnswer(state, text, runtime = null) {
   }
 
   if (
-    looksLikeShortTermNotice(t)
+    classifiedBotReplyActs(state, t).shortTermNotice
+    && !looksLikeGoodbye(state, t)
     && (
       state.extras?.shortTermNoticeSent
       || state.extras?.shortTermAccepted
@@ -893,7 +1291,7 @@ export function guardMakeAnswer(state, text, runtime = null) {
   if (
     state.extras?.postponedNoticeSent
     && (state.activeScenario === 'postponed' || state.category === 'postponed' || state.extras?.postponedKeepFar)
-    && POSTPONED_NOTICE_RE.test(t)
+    && classifiedBotReplyActs(state, t).postponedNotice
   ) {
     return {
       ok: false,
@@ -904,10 +1302,8 @@ export function guardMakeAnswer(state, text, runtime = null) {
     };
   }
 
-  if (state.extras?.tenantIssue || state.extras?.housingBreakageHint) {
-    if (
-      /(?:заезд|заехать|дата заезда|move-?in|check-?in|бюджет|budget|на какой срок|how long|how many months|продолжим подбор|подбер)/i.test(t)
-    ) {
+  if (state.extras?.tenantIssue) {
+    if (qualifyFieldsAskedInText(state, t).length) {
       return {
         ok: false,
         blocked: true,
@@ -919,7 +1315,7 @@ export function guardMakeAnswer(state, text, runtime = null) {
   }
 
   const quote = state.extras?.unitQuote;
-  if (quote?.fitsMoveIn === false && hasFalseFitClaim(t)) {
+  if (quote?.fitsMoveIn === false && hasFalseFitClaim(state, t)) {
     return {
       ok: false,
       blocked: true,
@@ -930,7 +1326,7 @@ export function guardMakeAnswer(state, text, runtime = null) {
     };
   }
 
-  if (quote?.periodSupported === false && (hasFalsePeriodClaim(t) || hasFalseFitClaim(t))) {
+  if (quote?.periodSupported === false && (hasFalsePeriodClaim(state, t) || hasFalseFitClaim(state, t))) {
     const bands = Array.isArray(quote.priceVariants)
       ? quote.priceVariants.map((v) => v.period).filter(Boolean).join(', ')
       : '';
@@ -944,7 +1340,7 @@ export function guardMakeAnswer(state, text, runtime = null) {
     };
   }
 
-  if (AREA_ASK_RE.test(t) && (/[?？]/.test(t) || /уточните|подскажите|please tell|could you/i.test(t))) {
+  if (classifiedBotReplyActs(state, t).areaAsk) {
     return {
       ok: false,
       blocked: true,
@@ -963,9 +1359,7 @@ export function guardMakeAnswer(state, text, runtime = null) {
     const offersCatalog =
       /\/tproduct\//i.test(t)
       || /colife\.(?:hk|ae)\//i.test(t)
-      || /подходящ\p{L}*\s+вариант|вот\s+(?:подходящ\p{L}*\s+)?вариант|here(?:'s| is) (?:a |an |one )?option|found (?:a |an )?(?:studio|apartment|unit)|рекомендую\s+(?:студи|квартир|вариант)/iu.test(
-        t,
-      );
+      || classifiedBotReplyActs(state, t).offersCatalog;
     if (offersCatalog && !state.extras?.qualifyFlexOffer) {
       return {
         ok: false,
@@ -1014,19 +1408,20 @@ export function guardMakeAnswer(state, text, runtime = null) {
   if (
     state.apartmentType === 'apartment'
     && !state.extras?.housingBoth
-    && ROOM_PUSH_RE.test(t)
+    && classifiedBotReplyActs(state, t).roomPush
     && !oobSharingAskDue(state)
+    && !searchBatchShowsRooms(runtime)
   ) {
     return {
       ok: false,
       blocked: true,
       error: 'apartment_only_no_room',
       agentInstruction:
-        'Client asked for a whole apartment (not a room). Do not suggest sharing/room. After empty search: if catalog already returned closest apartment options, list them and say how stay/date/type/price differs. Keep apartment, not room.',
+        'Client asked for a whole apartment (not a room). Do not suggest sharing/room unless the current search already returned in-budget rooms. If search returned more expensive apartments and in-budget rooms, list both with links.',
     };
   }
 
-  const emptyExplained = EMPTY_SEARCH_EXPLAIN_RE.test(t) || oobGapMentioned;
+  const emptyExplained = classifiedBotReplyActs(state, t).emptySearchExplain || oobGapMentioned;
   if (
     state.extras?.lastSearchNotFound
     && normalizeClientNotice(t)
@@ -1044,9 +1439,8 @@ export function guardMakeAnswer(state, text, runtime = null) {
   if (
     emptySearchHandoffDue(state)
     && !oobSharingAskDue(state)
-    && /[?？]/.test(t)
-    && /(budget|бюджет|type|тип|move-?in|заезд|stay|срок|area|район|raise|увелич|change|смен)/i.test(t)
-    && !/(specialist|operator|manager|специалист|оператор|менеджер|connect)/i.test(t)
+    && classifiedBotReplyActs(state, t).flexAsk
+    && !classifiedBotReplyActs(state, t).handoff
   ) {
     return {
       ok: false,
@@ -1075,7 +1469,7 @@ export function guardMakeAnswer(state, text, runtime = null) {
     && (runtime?.searchedThisTurn || state.extras?.lastSearchNotFound)
     && /[?？]/.test(t)
     && !emptyExplained
-    && !(oobSharingAskDue(state) && looksLikeOobSharingAsk(t))
+    && !(oobSharingAskDue(state) && looksLikeOobSharingAsk(state, t))
   ) {
     return {
       ok: false,
@@ -1090,8 +1484,8 @@ export function guardMakeAnswer(state, text, runtime = null) {
     state.extras?.lastSearchNotFound
     && (runtime?.searchedThisTurn || state.extras?.lastSearchNotFound)
     && state.extras?.emptySearchProbe
-    && !emptySearchAnswerMatchesProbe(t, state.extras.emptySearchProbe)
-    && !(oobSharingAskDue(state) && looksLikeOobSharingAsk(t))
+    && !emptySearchAnswerMatchesClassified(state, t, state.extras.emptySearchProbe)
+    && !(oobSharingAskDue(state) && looksLikeOobSharingAsk(state, t))
   ) {
     const probe = state.extras.emptySearchProbe;
     return {
@@ -1106,14 +1500,12 @@ export function guardMakeAnswer(state, text, runtime = null) {
     };
   }
 
-  const reask = detectKnownFieldReask(state, t);
+  const reask = await detectKnownFieldReask(state, t);
   if (reask) {
     const shortTermPeriodAsk = reask === 'period' && state.activeScenario === 'short_term';
     const flexAfterEmpty = Boolean(state.extras?.lastSearchNotFound)
       && ['budget', 'move_in', 'period', 'type'].includes(reask)
-      && /increase|raise|higher|adjust|увелич|поднят|выше|гибк|flex|different|another|later|earlier|other|change|смен|измен|друг(ой|ая|ое|ие)|позднее|раньше|move in by|заехать к|заезд до|that (?:date|stay|type)|такой срок|эта дата|этот тип/i.test(
-        t,
-      );
+      && Boolean(classifiedBotReplyActs(state, t).flexAsk);
     const offeredKind = String(state.extras?.emptySearchOffered?.kind || '');
     const flexAfterOffer = Boolean(offeredKind)
       && (
@@ -1133,29 +1525,39 @@ export function guardMakeAnswer(state, text, runtime = null) {
     }
   }
 
+  const repeatedAsk = repeatedUnansweredQualifyFields(state, t);
+  if (repeatedAsk.length) {
+    const nextKey = await nextUnrepeatedQualifyNoticeKey(state);
+    return {
+      ok: false,
+      blocked: true,
+      error: 'same_question_repeat',
+      agentInstruction:
+        `Do not ask ${repeatedAsk.join(', ')} again — the previous bot message already asked and the client did not answer. Ask only a still-missing qualify field that was not asked in the previous message${nextKey !== 'continue_known' ? ` (${nextKey})` : ''}. Maximum two questions.`,
+    };
+  }
+
   if (
     nextMissingQualifyNoticeKey(state) === 'ask_move_in'
     && !state.extras?.tenantIssue
-    && !state.extras?.housingBreakageHint
     && state.category !== 'non_target'
     && state.activeScenario !== 'non_target'
     && state.activeScenario !== 'short_term'
     && !state.extras?.qualifyFlexOffer
-    && !looksLikeShortTermNotice(t)
-    && !POSTPONED_NOTICE_RE.test(t)
-    && !GOODBYE_RE.test(t)
+    && !classifiedBotReplyActs(state, t).shortTermNotice
+    && !classifiedBotReplyActs(state, t).postponedNotice
+    && !classifiedBotReplyActs(state, t).goodbye
   ) {
-    const moveInAskRe = REASK_PATTERNS.find((row) => row.field === 'move_in')?.re;
-    const asksMoveIn = Boolean(moveInAskRe?.test(t))
-      || /when exactly|когда именно|planned move-in|планируем\w*\s+заезд/i.test(t);
-    const handoffNotice = /передаю вас|connect(?:ing)? you (?:to|with)|специалист|менеджер|operator|specialist|manager/i.test(t);
-    if (!asksMoveIn && !handoffNotice) {
+    const asksMoveIn = qualifyFieldsAskedInText(state, t).includes('move_in');
+    const handoffNotice = classifiedBotReplyActs(state, t).handoff;
+    const alreadyAskedMoveIn = lastAskedMissingQualifyFields(state).includes('move_in');
+    if (!asksMoveIn && !handoffNotice && !alreadyAskedMoveIn) {
       return {
         ok: false,
         blocked: true,
         error: 'move_in_required',
         agentInstruction:
-          'Move-in is still missing. Ask the exact move-in day before stay length, type, budget, or catalog. A vague month without a day is not a date.',
+          'Move-in is still missing. Keep any answer to the client knowledge-base question, then ask the exact move-in day before stay length, type, budget, or catalog. A vague month without a day is not a date.',
       };
     }
   }
@@ -1163,26 +1565,27 @@ export function guardMakeAnswer(state, text, runtime = null) {
   if (
     nextMissingQualifyNoticeKey(state) === 'ask_period'
     && !state.extras?.tenantIssue
-    && !state.extras?.housingBreakageHint
     && state.category !== 'non_target'
     && state.activeScenario !== 'non_target'
     && state.activeScenario !== 'short_term'
     && !state.extras?.qualifyFlexOffer
-    && !looksLikeShortTermNotice(t)
-    && !POSTPONED_NOTICE_RE.test(t)
-    && !GOODBYE_RE.test(t)
+    && !classifiedBotReplyActs(state, t).shortTermNotice
+    && !classifiedBotReplyActs(state, t).postponedNotice
+    && !classifiedBotReplyActs(state, t).goodbye
   ) {
-    const periodAskRe = REASK_PATTERNS.find((row) => row.field === 'period')?.re;
-    const asksPeriod = Boolean(periodAskRe?.test(t))
-      || /for how long|how long|на какой срок|срок аренд/i.test(t);
-    const handoffNotice = /передаю вас|connect(?:ing)? you (?:to|with)|специалист|менеджер|operator|specialist|manager/i.test(t);
-    if (!asksPeriod && !handoffNotice) {
+    const asksPeriod = qualifyFieldsAskedInText(state, t).includes('period');
+    const handoffNotice = classifiedBotReplyActs(state, t).handoff;
+    const alreadyAskedPeriod = lastAskedMissingQualifyFields(state).includes('period');
+    const offersCatalog = replyShowsCatalog(t)
+      || classifiedBotReplyActs(state, t).offersCatalog
+      || classifiedBotReplyActs(state, t).showedCatalog;
+    if ((!asksPeriod && !handoffNotice && !alreadyAskedPeriod) || offersCatalog) {
       return {
         ok: false,
         blocked: true,
         error: 'period_required',
         agentInstruction:
-          'Stay length is still missing. Ask how long they plan to stay before type, budget, or catalog.',
+          'Stay length is still missing. Ask how long they plan to stay before type, budget, or catalog. Do not list catalog options in this reply.',
       };
     }
   }
@@ -1194,21 +1597,17 @@ export function guardMakeAnswer(state, text, runtime = null) {
     !hasType
     && nextMissingQualifyNoticeKey(state) !== 'ask_move_in'
     && !state.extras?.tenantIssue
-    && !state.extras?.housingBreakageHint
     && state.category !== 'non_target'
     && state.activeScenario !== 'non_target'
     && state.activeScenario !== 'short_term'
     && !state.extras?.qualifyFlexOffer
-    && !looksLikeShortTermNotice(t)
-    && !POSTPONED_NOTICE_RE.test(t)
-    && !GOODBYE_RE.test(t)
+    && !classifiedBotReplyActs(state, t).shortTermNotice
+    && !classifiedBotReplyActs(state, t).postponedNotice
+    && !classifiedBotReplyActs(state, t).goodbye
   ) {
-    const typeAskRe = REASK_PATTERNS.find((row) => row.field === 'type')?.re;
-    const budgetAskRe = REASK_PATTERNS.find((row) => row.field === 'budget')?.re;
-    const asksType = Boolean(typeAskRe?.test(t))
-      || /type of (?:accommodation|housing)|housing type|тип жиль/i.test(t);
-    const asksBudget = Boolean(budgetAskRe?.test(t))
-      || /monthly budget|what is your budget|какой.{0,20}бюджет/i.test(t);
+    const askedNow = qualifyFieldsAskedInText(state, t);
+    const asksType = askedNow.includes('type');
+    const asksBudget = askedNow.includes('budget');
     if (asksBudget && !asksType) {
       return {
         ok: false,
@@ -1220,13 +1619,34 @@ export function guardMakeAnswer(state, text, runtime = null) {
     }
   }
 
+  if (
+    !state.extras?.qualifyFlexOffer
+    && !/\/tproduct\//i.test(t)
+    && !classifiedBotReplyActs(state, t).shortTermNotice
+    && !classifiedBotReplyActs(state, t).postponedNotice
+    && !classifiedBotReplyActs(state, t).goodbye
+    && qualifyFieldsAskedInText(state, t).length > 2
+  ) {
+    return {
+      ok: false,
+      blocked: true,
+      error: 'qualify_fields_packed',
+      agentInstruction:
+        'Ask the next missing qualify field and at most one other still-unknown field. Maximum two qualify fields in one message, even if there is only one question mark. Do not list move-in, stay, type and budget together.',
+    };
+  }
+
   const n = Number(runtime?.lastSearchCount);
   const lastSearchLinks = Array.isArray(runtime?.lastSearchLinks) ? runtime.lastSearchLinks : [];
   const searchJustRan = Boolean(runtime?.searchedThisTurn) || (Number.isFinite(n) && n > 0);
 
-  if (searchJustRan && Number(n) > 0 && lastSearchLinks.length) {
+  const stayMissingForLinks = !(Number(state.period) > 0)
+    && !state.extras?.qualifyFlexOffer
+    && state.activeScenario !== 'short_term'
+    && state.category !== 'short_term';
+  if (searchJustRan && Number(n) > 0 && lastSearchLinks.length && !stayMissingForLinks) {
     const answerIds = new Set();
-    const urls = String(t).match(/https?:\/\/[^\s)\]]+/g) || [];
+    const urls = extractHttpUrls(t);
     for (const raw of urls) {
       for (const id of extractApartmentIdsFromUrl(raw)) answerIds.add(id);
     }
@@ -1249,10 +1669,13 @@ export function guardMakeAnswer(state, text, runtime = null) {
   const count = Number.isFinite(n)
     ? n
     : (lastSearchLinks.length === 1 && searchJustRan ? 1 : null);
-  if (count === 1 && (PLURAL_OPTIONS_RE.test(t) || PLURAL_OPTIONS_RU_RE.test(t))) {
-    t = t
-      .replace(PLURAL_OPTIONS_RE, 'an option')
-      .replace(PLURAL_OPTIONS_RU_RE, '$1один вариант');
+  if (count === 1 && classifiedBotReplyActs(state, t).pluralOptions) {
+    return {
+      ok: false,
+      blocked: true,
+      error: 'plural_when_one',
+      agentInstruction: 'Search returned one option. Describe it as one option, not several.',
+    };
   }
 
   if (oobGapMentioned) {

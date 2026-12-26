@@ -1,13 +1,13 @@
 import { getPool, query } from './db.js';
 import { detectLangFromTranscript } from './reply.js';
-import { looksLikePostponedNotice, looksLikeShortTermNotice } from './scenarios.js';
+import { applyClientIntent } from './clientIntent.js';
 import { rememberShownCatalogFromText, upcomingClientMoveInDate } from './searchApartment.js';
 
 /**
  * Qualify filters snapshot for turn meta / restore.
  *
  * @param {import('./state.js').DialogState|null|undefined} state
- * @returns {{ budget: number|null, period: number|null, types: number[], area: string[], routingMoveInDate: string|null, moveInWindowEnd: string|null }}
+ * @returns {object}
  */
 export function qualifyFiltersFromState(state) {
   return {
@@ -19,6 +19,37 @@ export function qualifyFiltersFromState(state) {
     moveInWindowEnd: upcomingClientMoveInDate(state?.extras?.moveInWindowEnd) || null,
     apartmentType: state?.apartmentType || null,
     residents: state?.residents || null,
+    guests: Number(state?.extras?.guests) > 0 ? Number(state.extras.guests) : null,
+    housingBoth: Boolean(state?.extras?.housingBoth),
+    leadIntent: state?.extras?.leadIntent || null,
+    tenantIssue: Boolean(state?.extras?.tenantIssue),
+    housingBreakageHint: Boolean(state?.extras?.housingBreakageHint),
+    tenantResidentHint: Boolean(state?.extras?.tenantResidentHint),
+    shortTermAccepted: Boolean(state?.extras?.shortTermAccepted),
+    shortTermNoticeSent: Boolean(state?.extras?.shortTermNoticeSent),
+    sharingMultiResidentHandoff: Boolean(state?.extras?.sharingMultiResidentHandoff),
+    postponedNoticeSent: Boolean(state?.extras?.postponedNoticeSent),
+    postponedEarlierOk: Boolean(state?.extras?.postponedEarlierOk),
+    postponedKeepFar: Boolean(state?.extras?.postponedKeepFar),
+    postponedClosed: Boolean(state?.extras?.postponedClosed),
+    areaFlexible: Boolean(state?.extras?.areaFlexible),
+    clientAskedAllOptions: Boolean(state?.extras?.clientAskedAllOptions),
+    clientAskedMoreOptions: Boolean(state?.extras?.clientAskedMoreOptions),
+    oobSharingAsked: Boolean(state?.extras?.oobSharingAsked),
+    oobSharingAccepted: Boolean(state?.extras?.oobSharingAccepted),
+    oobSharingDeclined: Boolean(state?.extras?.oobSharingDeclined),
+    oobAreaDropped: Boolean(state?.extras?.oobAreaDropped),
+    oobStayConsidered: Boolean(state?.extras?.oobStayConsidered),
+    oobRoomsOffered: Boolean(state?.extras?.oobRoomsOffered),
+    oobStudioOffered: Boolean(state?.extras?.oobStudioOffered),
+    oobBudgetFlexSearched: Boolean(state?.extras?.oobBudgetFlexSearched),
+    oobMinQuoted: Boolean(state?.extras?.oobMinQuoted),
+    oobTypeFloor: Number.isFinite(Number(state?.extras?.oobTypeFloor))
+      ? Number(state.extras.oobTypeFloor)
+      : null,
+    offerFeedbackDone: Boolean(state?.extras?.offerFeedbackDone),
+    lastOfferRejected: Boolean(state?.extras?.lastOfferRejected),
+    lastSearchNotFound: Boolean(state?.extras?.lastSearchNotFound),
     unitNumber: state?.unitNumber || null,
     unitLookupStatus: state?.unitLookupStatus || null,
     searchAttempts: Number(state?.searchAttempts) || 0,
@@ -56,6 +87,38 @@ export function applyPersistedQualifyFilters(state, meta) {
   }
   if (filters.apartmentType) state.apartmentType = String(filters.apartmentType);
   if (filters.residents) state.residents = String(filters.residents);
+  state.extras = state.extras || {};
+  if (Number(filters.guests) > 0) state.extras.guests = Number(filters.guests);
+  if (filters.housingBoth) state.extras.housingBoth = true;
+  if (filters.leadIntent) state.extras.leadIntent = String(filters.leadIntent);
+  if (filters.tenantIssue) state.extras.tenantIssue = true;
+  if (filters.housingBreakageHint) state.extras.housingBreakageHint = true;
+  if (filters.tenantResidentHint) state.extras.tenantResidentHint = true;
+  if (filters.shortTermAccepted) state.extras.shortTermAccepted = true;
+  if (filters.shortTermNoticeSent) state.extras.shortTermNoticeSent = true;
+  if (filters.sharingMultiResidentHandoff) state.extras.sharingMultiResidentHandoff = true;
+  if (filters.postponedNoticeSent) state.extras.postponedNoticeSent = true;
+  if (filters.postponedEarlierOk) state.extras.postponedEarlierOk = true;
+  if (filters.postponedKeepFar) state.extras.postponedKeepFar = true;
+  if (filters.postponedClosed) state.extras.postponedClosed = true;
+  if (filters.areaFlexible) state.extras.areaFlexible = true;
+  if (filters.clientAskedAllOptions) state.extras.clientAskedAllOptions = true;
+  if (filters.clientAskedMoreOptions) state.extras.clientAskedMoreOptions = true;
+  if (filters.oobSharingAsked) state.extras.oobSharingAsked = true;
+  if (filters.oobSharingAccepted) state.extras.oobSharingAccepted = true;
+  if (filters.oobSharingDeclined) state.extras.oobSharingDeclined = true;
+  if (filters.oobAreaDropped) state.extras.oobAreaDropped = true;
+  if (filters.oobStayConsidered) state.extras.oobStayConsidered = true;
+  if (filters.oobRoomsOffered) state.extras.oobRoomsOffered = true;
+  if (filters.oobStudioOffered) state.extras.oobStudioOffered = true;
+  if (filters.oobBudgetFlexSearched) state.extras.oobBudgetFlexSearched = true;
+  if (filters.oobMinQuoted) state.extras.oobMinQuoted = true;
+  if (Number.isFinite(Number(filters.oobTypeFloor))) {
+    state.extras.oobTypeFloor = Number(filters.oobTypeFloor);
+  }
+  if (filters.offerFeedbackDone) state.extras.offerFeedbackDone = true;
+  if (filters.lastOfferRejected) state.extras.lastOfferRejected = true;
+  if (filters.lastSearchNotFound) state.extras.lastSearchNotFound = true;
   if (filters.unitNumber) state.unitNumber = String(filters.unitNumber);
   if (filters.unitLookupStatus) state.unitLookupStatus = String(filters.unitLookupStatus);
   if (Number(filters.searchAttempts) > 0) state.searchAttempts = Number(filters.searchAttempts);
@@ -191,7 +254,7 @@ export async function persistSandboxTurn(payload) {
     body: String(payload.userText || '').slice(0, 5000),
     response_sec: null,
     credits: 0,
-    meta_json: null,
+    meta_json: payload.userMeta ? JSON.stringify(payload.userMeta) : null,
     created_at: now,
   });
 
@@ -218,6 +281,7 @@ export async function persistSandboxTurn(payload) {
  *   responseSec?: number|null,
  *   credits?: number,
  *   meta?: object|null,
+ *   userMeta?: object|null,
  *   persistUser?: boolean,
  * }} payload
  * @returns {Promise<void>}
@@ -236,7 +300,7 @@ export async function persistLiveTurn(payload) {
       body: String(payload.userText || '').slice(0, 5000),
       response_sec: null,
       credits: 0,
-      meta_json: null,
+      meta_json: payload.userMeta ? JSON.stringify(payload.userMeta) : null,
       created_at: now,
     });
   }
@@ -347,9 +411,24 @@ export async function restoreDialogFromDb(dialogId, chatId, state, botDbId = nul
         meta = JSON.parse(meta);
       }
       applyPersistedQualifyFilters(state, meta);
+      if (meta?.clientIntent) applyClientIntent(state, meta.clientIntent);
       const tag = String(meta?.safety_tag || '');
       if (tag === 'early_attachment_ask' || tag === 'image_cannot_analyze') {
         attachmentAsks += 1;
+      }
+      if (
+        tag === 'early_short_term_notice'
+        || tag === 'short_term_empty_reply_safety'
+        || tag === 'short_term_notice'
+      ) {
+        state.extras.shortTermNoticeSent = true;
+      }
+      if (
+        tag === 'early_postponed_notice'
+        || tag === 'postponed_empty_reply_safety'
+        || tag === 'postponed_notice'
+      ) {
+        state.extras.postponedNoticeSent = true;
       }
     }
     if (attachmentAsks > 0) {
@@ -362,19 +441,6 @@ export async function restoreDialogFromDb(dialogId, chatId, state, botDbId = nul
 
     if (!state.language) {
       state.language = detectLangFromTranscript(state.transcript);
-    }
-    const alreadyAsked = state.transcript.some(
-      (line) => /^Bot: /i.test(String(line)) && looksLikeShortTermNotice(String(line).replace(/^Bot:\s*/i, '')),
-    );
-    if (alreadyAsked) {
-      state.extras.shortTermNoticeSent = true;
-    }
-    const postponedAsked = state.transcript.some(
-      (line) => /^Bot: /i.test(String(line))
-        && looksLikePostponedNotice(String(line).replace(/^Bot:\s*/i, '')),
-    );
-    if (postponedAsked) {
-      state.extras.postponedNoticeSent = true;
     }
     const qualifyFlexOffered = rows.some((row) => {
       let meta = row.meta_json;
@@ -408,12 +474,11 @@ export async function restoreDialogFromDb(dialogId, chatId, state, botDbId = nul
 export function bucketEscalateReason(reason) {
   const t = String(reason || '').toLowerCase();
   if (!t) return null;
-  if (/(operator|human|manager|человек|оператор|менеджер)/i.test(t) && /(ask|request|хочу|позов|need|speak)/i.test(t)) {
+  if (t.includes('requested_by_user') || t.includes('booking_confirmed') || t.includes('user_requested')) {
     return 'user_requested';
   }
-  if (/(rule|terminal|scenario|non_target|short_term|sharing|postponed|no_information|policy)/i.test(t)) {
-    return 'rule';
+  if (t.includes('qualify_stall') || t.includes('unknown') || t.includes('unclear')) {
+    return 'unknown';
   }
-  if (/(know|answer|не знаю|no answer|kb|knowledge)/i.test(t)) return 'unknown';
   return 'rule';
 }

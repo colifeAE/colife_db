@@ -219,20 +219,6 @@ export function resolveSlashMoveInDate(text) {
 }
 
 /**
- * @param {string} text
- * @returns {boolean}
- */
-export function clientSaidOnMyWayWithoutDate(text) {
-  const raw = String(text || '');
-  if (!/\bon my way\b/i.test(raw) && !/по пути/i.test(raw)) return false;
-  if (clientNamedMonthOrNumericDate(raw)) return false;
-  if (/(?:^|[^\p{L}\p{N}])(?:today|tomorrow|asap|immediately|сегодня|завтра)(?=[^\p{L}\p{N}]|$)/iu.test(raw)) {
-    return false;
-  }
-  return true;
-}
-
-/**
  * Apply deterministic date rules after the model or test hook.
  *
  * @param {string} text
@@ -246,50 +232,7 @@ export function finalizeClientMoveInExtract(text, modelDate) {
   if (slash && !slash.date) return { moveInDate: null, moveInWindowEnd: null };
   const window = resolveMonthPartMoveInWindow(text);
   if (window) return { moveInDate: window.start, moveInWindowEnd: window.end };
-  if (clientSaidOnMyWayWithoutDate(text)) return { moveInDate: null, moveInWindowEnd: null };
-  if (!modelDate) {
-    const bareMonth = resolveBareMonthMoveInDate(text);
-    if (bareMonth) return { moveInDate: bareMonth, moveInWindowEnd: null };
-  }
   return { moveInDate: modelDate || null, moveInWindowEnd: null };
-}
-
-/**
- * Beginning, in, from, or a bare month name without a day: the 1st of that month.
- *
- * @param {string} text
- * @returns {string|null}
- */
-export function resolveBareMonthMoveInDate(text) {
-  const raw = String(text || '');
-  if (/\d{1,2}[./-]\d{1,2}/.test(raw)) return null;
-  if (new RegExp(`\\b\\d{1,2}(?:st|nd|rd|th)?\\s+${MONTH_PART_EN}\\b`, 'i').test(raw)) return null;
-  if (new RegExp(`\\b${MONTH_PART_EN}\\s+\\d{1,2}(?:st|nd|rd|th)?\\b`, 'i').test(raw)) return null;
-  if (/(?:discount|promo|leave|leaving|checkout|available|скидк|выезд)/i.test(raw)) return null;
-  if (/(?:^|[^\p{L}\p{N}])(?:during|end\s+of|late|early|mid|middle|конец|середин|поздн|ранн)(?=[^\p{L}\p{N}]|$)/iu.test(raw)) {
-    return null;
-  }
-  const match = raw.trim().match(new RegExp(
-    `^(?:(?:i\\s+)?(?:want|plan|need|looking)\\s+to\\s+)?(?:move(?:\\s+in)?\\s+)?(?:(?:beginning|start|начало)\\s+(?:of\\s+)?)?(?:in\\s+|from\\s+|в\\s+|с\\s+)?(?:${MONTH_PART_EN}|${MONTH_PART_RU})(?:\\s+(20\\d{2}))?[.!?]?$`,
-    'iu',
-  ));
-  if (!match) return null;
-  const monthIndex = monthIndexFromPartName(match[1] || match[2]);
-  if (monthIndex < 0) return null;
-  const explicitYear = match[3] ? Number(match[3]) : null;
-  const now = new Date();
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  let year = explicitYear || today.getFullYear();
-  let candidate = new Date(year, monthIndex, 1);
-  if (!explicitYear && candidate.getTime() < today.getTime()) {
-    if (today.getFullYear() === year && today.getMonth() === monthIndex) {
-      candidate = today;
-    } else {
-      candidate = new Date(year + 1, monthIndex, 1);
-    }
-  }
-  if (candidate.getTime() < today.getTime()) return null;
-  return ddMmYyyyFromDate(candidate);
 }
 
 /**
@@ -466,7 +409,7 @@ export async function extractClientMoveInDate(input) {
           'A named weekday with this or next is the next occurrence of that weekday, including next week if this week\'s day already passed. A bare weekday without this or next is null.',
           'A client budget plus a named day, such as 15k from 1 Feb, is still a move-in date. Apartment availability is not.',
           'Christmas or around Christmas: 25 December. Christmas Eve: 24 December. New Year: 1 January. before Christmas: null.',
-          'Around or approximately a named day still uses that named day. Use the start date of a stay range for both routing and search.',
+          'Around or approximately a named day still uses that named day. Around or approximately a named month without a day, such as around April next year, is null. Use the start date of a stay range for both routing and search.',
           'End of a named month, конец месяца, в конце месяца, EOY, or end of year: last day of that month or 31 December. Beginning, first week, 1st week, anytime, in, from, starting, or a bare month name without a day: the 1st. Next month: the 1st of the following month.',
           'Early or ранний named month without a day: the 1st of that month. Mid, middle, or середина: the 10th. Late or поздний: the 20th. During a named month without a day: null. Q1 or a quarter without a day: null. next week, this weekend, soon, after New Year, after Christmas: null.',
           previousDate

@@ -24,12 +24,15 @@ import {
   nonTargetTurnShouldLeave,
   looksLikeImageMention,
   looksLikeNonCatalogLinkDump,
-  looksLikeOfferReject,
   nextMissingQualifyNoticeKey,
+  nextUnrepeatedQualifyNoticeKey,
   unansweredQualifyFlexDue,
+  qualifySlotsChanged,
   qualifyRefusalDue,
+  overBudgetOfferCaption,
+  mixedBudgetOfferCaption,
 } from './answerGuard.js';
-import { coerceTypesForApartmentIntent } from './types.js';
+import { coerceTypesForApartmentIntent, occupancySearchMinPrice } from './types.js';
 import {
   upsertChat,
   insertMessage,
@@ -51,13 +54,15 @@ import {
   parseModelReply,
   debouncePartsHaveFileOrVideo,
   eventHasFileOrVideo,
+  messageFileIds,
   parseIgnoreMessages,
+  isConnectorNonClientMessage,
   shouldHandleMessageEvent,
   shouldInspectMessageAuthor,
   stripIgnoreMessages,
-  wantsBookingHandoff,
-  wantsOperator,
 } from './reply.js';
+import { applyClientIntent, clientIntentFlag, clientKbQuestion, emptyClientIntent } from './clientIntent.js';
+import { classifiedBotReplyActs, classifyBotReplyForText } from './askedQualifyFields.js';
 import { parseClientNotices, renderClientNotice } from './clientNotices.js';
 import {
   enrichStateForLeave,
@@ -77,29 +82,23 @@ import {
   greetingIntroOnly,
   mergeOpeningGreeting,
   openingGreetingHasKnownSlots,
-  isBareGreeting,
-  looksLikeAffirmative,
-  looksLikeJobIntent,
-  looksLikeNegative,
   looksLikeRobotTemplate,
   prepareClientAnswer,
   clientNoticeKeyFromText,
   looksLikeTechnicalClientText,
 } from './scenarios.js';
 import {
-  clientAreaFlexible,
   rememberShownCatalogFromText,
-  wantsAllCatalogOptions,
-  wantsMoreCatalogOptions,
   emptySearchProbeSafetyText,
   emptySearchHandoffDue,
   searchQualifyFlexOffers,
   searchMoveInDate,
 } from './searchApartment.js';
-import { applyCatalogUnitToState, findByUnitNumber } from './tools.js';
+import { applyCatalogUnitToState, findByUnitNumber, findCatalogByListedPrice } from './tools.js';
 import { canReplaceCategory } from './categories.js';
 import { notifyNewLiveChatIfNeeded } from './newChatNotify.js';
 import { applyClientQualifyExtract, extractClientQualify } from './qualifyExtract.js';
+import { askedQualifyFieldsForText } from './askedQualifyFields.js';
 import { getAiModel, getBotSetting, getBotSettingJson, setBotSetting } from './settings.js';
 import { createMessageDebouncer, mergeDebouncedTexts } from './messageDebounce.js';
 import {
@@ -191,28 +190,20 @@ async function forceCatalogSearchIfNeeded(attemptMessages, runtime, state, step)
   if (runtime.forcedSearch || runtime.searchedThisTurn) return false;
   if (step >= 8) return false;
   if (state.handedOff || runtime.pendingHandoff) return false;
-  const lastUser = (() => {
-    const lines = Array.isArray(state.transcript) ? state.transcript : [];
-    for (let i = lines.length - 1; i >= 0; i -= 1) {
-      const line = String(lines[i] || '');
-      if (line.startsWith('User: ')) return line.slice(6);
-    }
-    return '';
-  })();
-  const areaFlexible = clientAreaFlexible(lastUser) || Boolean(state.extras?.areaFlexible);
+  const areaFlexible = clientIntentFlag(state, 'areaFlexible') || Boolean(state.extras?.areaFlexible);
   const flexRetryNeeded = Boolean(state.extras?.lastSearchNotFound)
     && Number(state.budget) > 0
     && (
       Boolean(state.extras?.flexApplied && !state.extras?.searchedAfterFlex)
       || areaFlexible
-      || wantsMoreCatalogOptions(lastUser)
-      || wantsAllCatalogOptions(lastUser)
+      || clientIntentFlag(state, 'moreOptions')
+      || clientIntentFlag(state, 'allOptions')
       || (Array.isArray(state.area) && state.area.length > 0 && Boolean(state.extras?.lastQualifyAreaNamed))
       || (Array.isArray(state.extras?.emptySearchRefused) && state.extras.emptySearchRefused.length > 0)
     );
   const moreNeedsNext = Number(state.budget) > 0
     && (state.shownLinks || []).length > 0
-    && (wantsMoreCatalogOptions(lastUser) || wantsAllCatalogOptions(lastUser));
+    && (clientIntentFlag(state, 'moreOptions') || clientIntentFlag(state, 'allOptions'));
   const areaRetryNeeded = Number(state.budget) > 0
     && (
       areaFlexible
@@ -380,17 +371,105 @@ async function forceEmptySearchLadderIfNeeded(attemptMessages, runtime, state, s
  * Compact slot snapshot for turn meta / miss analysis.
  *
  * @param {import('./state.js').DialogState} state
- * @returns {{ budget: boolean, period: boolean, move_in: boolean, type: boolean }}
+ * @returns {{ budget: boolean, period: boolean, move_in: boolean, type: boolean, area: string[], budgetValue: number, periodValue: number, moveInValue: string, typeValue: string, guests: number }}
  */
 function slotsSnapshot(state) {
+  const budget = Number(state.budget) > 0 ? Number(state.budget) : 0;
+  const period = Number(state.period) > 0 ? Number(state.period) : 0;
+  const moveIn = String(state.routingMoveInDate || state.savedMoveInDate || '');
+  const type = String(
+    state.apartmentType
+    || (Array.isArray(state.types) && state.types.length ? state.types.join('|') : ''),
+  );
   return {
-    budget: Number(state.budget) > 0,
-    period: Number(state.period) > 0,
-    move_in: Boolean(
-      state.routingMoveInDate || state.savedMoveInDate || state.extras?.days_to_checkin != null,
-    ),
-    type: Boolean(state.apartmentType || (Array.isArray(state.types) && state.types.length)),
+    budget: budget > 0,
+    period: period > 0,
+    move_in: Boolean(moveIn || state.extras?.days_to_checkin != null),
+    type: Boolean(type),
+    area: Array.isArray(state.area) ? state.area.map(String) : [],
+    budgetValue: budget,
+    periodValue: period,
+    moveInValue: moveIn,
+    typeValue: type,
+    guests: Number(state.extras?.guests) > 0 ? Number(state.extras.guests) : 0,
   };
+}
+
+/**
+ * Last bot line already in the transcript.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @returns {string}
+ */
+function lastBotUtterance(state) {
+  const lines = Array.isArray(state?.transcript) ? state.transcript : [];
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = String(lines[i] || '');
+    if (line.startsWith('Bot: ')) return line.slice(5);
+  }
+  return '';
+}
+
+/**
+ * Asked qualify fields for a reply that was already sent.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {string} text
+ * @returns {Promise<Array<'move_in'|'period'|'type'|'budget'>|null>}
+ */
+async function persistedAskedFields(state, text) {
+  try {
+    return await askedQualifyFieldsForText(state, text);
+  } catch (err) {
+    console.error('ol-bot asked qualify fields persist classify failed', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return null;
+  }
+}
+
+/**
+ * Move asked-field classify credits into the turn metrics.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {{ credits: number }} metrics
+ * @returns {void}
+ */
+function takeAskedQualifyCredits(state, metrics) {
+  const extra = Number(state.extras?.askedQualifyCredits) || 0;
+  if (!extra) return;
+  metrics.credits += extra;
+  state.extras.askedQualifyCredits = 0;
+}
+
+/**
+ * User-message meta for file ids and this turn's classified client intent.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @returns {object}
+ */
+function turnUserMeta(state) {
+  return {
+    ...(state.extras?.turnHasFile
+      ? { hasFile: true, fileIds: state.extras.turnFileIds || [] }
+      : {}),
+    clientIntent: state.extras?.clientIntent || emptyClientIntent(),
+  };
+}
+
+/**
+ * Client lead when unanswered qualify flex had to leave the named district.
+ *
+ * @param {string[]|null|undefined} areas
+ * @param {string} lang
+ * @returns {string}
+ */
+function qualifyFlexAreaDroppedLead(areas, lang) {
+  const named = (Array.isArray(areas) ? areas : []).map(String).filter(Boolean).join(', ');
+  if (!named) return '';
+  if (lang === 'ru') return `В районе ${named} свободных вариантов нет. Могу предложить варианты в других районах.`;
+  if (lang === 'yue') return `${named}而家冇空置選擇。可以提供其他地區的選擇。`;
+  return `There are no free options in ${named}. I can offer options in other districts.`;
 }
 
 /**
@@ -418,25 +497,6 @@ function formatQualifyFlexOptions(rows, currency) {
 }
 
 /**
- * Stay labels from the shown flex options when the client has not named a period.
- *
- * @param {Array<{ apartment?: object }>} rows
- * @returns {string}
- */
-function shownQualifyFlexStay(rows) {
-  const labels = [];
-  for (const row of rows || []) {
-    const apt = row?.apartment || {};
-    if (apt.period != null && String(apt.period).trim()) labels.push(String(apt.period).trim());
-    for (const variant of apt.priceVariants || []) {
-      const label = variant?.period ?? variant?.label ?? variant?.periodLabel;
-      if (label != null && String(label).trim()) labels.push(String(label).trim());
-    }
-  }
-  return [...new Set(labels)].slice(0, 3).join(', ');
-}
-
-/**
  * Confirm line built from the shown flex options.
  *
  * @param {import('./state.js').DialogState} state
@@ -456,9 +516,7 @@ function qualifyFlexTerms(state, rows, lang) {
       ? `${Math.min(...prices)}${currency ? ` ${currency}` : ''}`
       : `${Math.min(...prices)}–${Math.max(...prices)}${currency ? ` ${currency}` : ''}`)
     : '';
-  const period = Number(state.period) >= 1
-    ? String(state.period)
-    : shownQualifyFlexStay(rows);
+  const period = Number(state.period) >= 1 ? String(state.period) : '';
   const periodHasUnit = /month|мес|個月|月/i.test(period);
   if (lang === 'ru') {
     return [
@@ -627,7 +685,7 @@ export async function emptySearchSafetyReply(state, lang, noticeFor) {
     return { notice, safetyTag: 'empty_search_flex_safety', handoffReason: null };
   }
   const handoffReason = closeNow ? 'empty_search_twice' : 'empty_search_no_flex';
-  const closeGate = assertHandoffAllowed(state, handoffReason);
+  const closeGate = await assertHandoffAllowed(state, handoffReason);
   if (closeGate) {
     return {
       notice,
@@ -686,6 +744,7 @@ async function markEarlyClientTurn(state, started, reply, tag) {
       analysis,
       bitrix_deal_card: bitrixCard,
       safety_tag: tag,
+      asked_fields: await persistedAskedFields(state, text),
       slots_end: slotsSnapshot(state),
       filters: qualifyFiltersFromState(state),
     },
@@ -966,6 +1025,8 @@ export function createBotWorker(config) {
     if (isSandbox(state, dialogId)) return;
     const m = metricsFor(dialogId, chatId);
     const elapsed = Math.round((Date.now() - started) / 1000);
+    const askedFields = await persistedAskedFields(state, assistantText);
+    takeAskedQualifyCredits(state, m);
     await persistLiveTurn({
       chatId: m.chatId,
       dialogId: m.dialogId,
@@ -973,7 +1034,12 @@ export function createBotWorker(config) {
       assistantText,
       responseSec: elapsed,
       credits: m.credits,
-      meta: { safety_tag: tag, filters: qualifyFiltersFromState(state) },
+      meta: {
+        safety_tag: tag,
+        asked_fields: askedFields,
+        filters: qualifyFiltersFromState(state),
+      },
+      userMeta: turnUserMeta(state),
       persistUser: opts.persistUser,
     });
     await upsertChat({
@@ -999,6 +1065,59 @@ export function createBotWorker(config) {
       category: state.category,
       line_id: lineId,
     });
+  }
+
+  /**
+   * Show the next qualify-flex catalog pack or hand off if the pack is empty.
+   *
+   * @param {import('./state.js').DialogState} state
+   * @param {string} dialogId
+   * @param {string|number|null} chatId
+   * @param {string} text
+   * @param {string} lang
+   * @param {number} started
+   * @returns {Promise<void>}
+   */
+  async function offerQualifyFlexPack(state, dialogId, chatId, text, lang, started) {
+    const m = metricsFor(dialogId, chatId);
+    const types = coerceTypesForApartmentIntent(state, state.types || []);
+    const found = searchQualifyFlexOffers(state, loadOfferApartments(portalId), types);
+    const rows = found.apartments || [];
+    if (rows.length) {
+      state.extras.qualifyFlexOffer = true;
+      state.extras.qualifyFlexOffered = true;
+      const options = formatQualifyFlexOptions(rows, String(state.extras?.currency || ''));
+      const terms = qualifyFlexTerms(state, rows, lang);
+      const prices = rows
+        .map((row) => Number(row?.apartment?.priceForPeriod ?? row?.apartment?.price))
+        .filter((n) => Number.isFinite(n) && n > 0);
+      const budget = Number(state.budget);
+      const budgetLead = budget > 0 && prices.length && prices.every((price) => price > budget)
+        ? overBudgetOfferCaption(state, rows.length, { lastSearchApartments: rows })
+        : (budget > 0 && prices.some((price) => price > budget)
+          ? mixedBudgetOfferCaption(state, rows.length, { lastSearchApartments: rows })
+          : '');
+      const notice = [budgetLead, await clientNotice('qualify_flex_offer', lang, { options, terms })]
+        .filter(Boolean)
+        .join('\n\n');
+      const areaLead = found.areaDropped
+        ? qualifyFlexAreaDroppedLead(found.requestedArea || state.area, lang)
+        : '';
+      const sentNotice = [areaLead, notice].filter(Boolean).join('\n\n');
+      await deliver(dialogId, state, { message: sentNotice, keyboard: await operatorKeyboard() });
+      const sent = prepareClientAnswer(sentNotice, lang) || sentNotice;
+      state.transcript.push(`Bot: ${sent}`);
+      state.introduced = true;
+      m.responses.push(Math.round((Date.now() - started) / 1000));
+      await ensureChatConnected(state, dialogId, text, 'qualify_flex_offer');
+      await markEarlyClientTurn(state, started, sent, 'qualify_flex_offer');
+      await persistClientTurn(state, dialogId, chatId, text, sent, 'qualify_flex_offer', started);
+      return;
+    }
+    const notify = await clientNotice('handoff', lang);
+    await markEarlyClientTurn(state, started, notify, 'qualify_flex_empty');
+    await persistClientTurn(state, dialogId, chatId, text, notify, 'qualify_flex_empty', started);
+    await runTerminal(dialogId, chatId, state, 'A', 'qualify_flex_empty', notify);
   }
 
   /**
@@ -1044,6 +1163,8 @@ export function createBotWorker(config) {
     state.extras.botDbId = botDbId;
     state.extras.portalId = portalId;
     state.extras.botSlug = botSlug;
+    state.extras.aiApiKey = apiKey;
+    state.extras.aiModel = currentModel;
     state.extras.postponedFromDate = live.postponedFromDate;
     state.extras.catalogUrl = live.catalogUrl;
     if (currency) state.extras.currency = currency;
@@ -1346,6 +1467,7 @@ export function createBotWorker(config) {
         reply,
         responseSec: last.response_sec ?? null,
         meta: last.meta || null,
+        userMeta: turnUserMeta(state),
         category: state.category || null,
         tags: state.activeScenario || null,
         escalated: Boolean(state.handedOff || last.handedOff),
@@ -1754,10 +1876,61 @@ export function createBotWorker(config) {
     let userTurnPersisted = false;
 
     const hasFile = Boolean(opts.hasFile || eventHasFileOrVideo(event));
-    const operatorAskEarlyFile = looksLikeRobotTemplate(text) ? freeClientText(text) : text;
+    state.extras = state.extras || {};
+    state.extras.turnHasFile = hasFile;
+    state.extras.turnFileIds = messageFileIds(event?.data?.message);
+    state.extras.askedQualifyCredits = 0;
+    applyClientIntent(state, emptyClientIntent());
+    state.extras.slotsBeforeQualifyFlex = slotsSnapshot(state);
+    let listingAmount = null;
+    const dateText = clientTextForHydrate(
+      looksLikeRobotTemplate(text) ? (freeClientText(text) || '') : text,
+    );
+    if (dateText && !isRobotOnlyMessage(text)) {
+      try {
+        const model = await getAiModel(botDbId, defaultModel);
+        currentModel = model;
+        state.extras.aiModel = model;
+        const extracted = await extractClientQualify({
+          apiKey,
+          model,
+          text: dateText,
+          previousDate: state.savedMoveInDate || state.routingMoveInDate || null,
+          previousBotText: lastBotUtterance(state),
+          shortTermNoticeSent: Boolean(state.extras?.shortTermNoticeSent),
+          botId: botDbId,
+          portalId,
+        });
+        if (extracted.credits) m.credits += extracted.credits;
+        if (extracted.moveInDate) {
+          applyClientMoveInDate(state, extracted.moveInDate, extracted.moveInWindowEnd ?? null);
+        }
+        applyClientQualifyExtract(state, extracted);
+        listingAmount = extracted.listingPrice;
+        state.extras.lastQualifyAreaNamed = Array.isArray(extracted.area) && extracted.area.length > 0;
+        state.extras.qualifyExtractDoneThisTurn = true;
+      } catch (err) {
+        console.error('ol-bot qualify extract failed', {
+          botSlug,
+          dialogId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    const langText = languageSourceText(text);
+    const switchTo = explicitLanguageSwitch(state);
+    if (switchTo) {
+      state.language = switchTo;
+    } else {
+      const detected = detectLang(langText || '');
+      if (detected) state.language = detected;
+      else if (!state.language) {
+        state.language = detectLangFromTranscript(state.transcript) || 'en';
+      }
+    }
     const fileCaptionCanLeave = textHasListingHint(text)
-      || wantsOperator(operatorAskEarlyFile)
-      || wantsBookingHandoff(operatorAskEarlyFile);
+      || clientIntentFlag(state, 'wantsOperator')
+      || clientIntentFlag(state, 'wantsBooking');
     const alreadyAskedAttachment = (Number(state.attachmentAskCount) || 0) >= 1;
     const attachmentNeedsAskPath = (!text || (hasFile && !fileCaptionCanLeave))
       && !(alreadyAskedAttachment && Boolean(text));
@@ -1863,17 +2036,6 @@ export function createBotWorker(config) {
       return;
     }
 
-    const langText = languageSourceText(text);
-    const switchTo = explicitLanguageSwitch(text);
-    if (switchTo) {
-      state.language = switchTo;
-    } else {
-      const detected = detectLang(langText || '');
-      if (detected) state.language = detected;
-      else if (!state.language) {
-        state.language = detectLangFromTranscript(state.transcript) || 'en';
-      }
-    }
     state.transcript.push(`User: ${text}`);
     if (state.transcript.length > 40) state.transcript.splice(0, state.transcript.length - 40);
     if (!isRobotOnlyMessage(text)) {
@@ -1887,38 +2049,9 @@ export function createBotWorker(config) {
         category: state.category || null,
         scenario: state.activeScenario || null,
       };
-      const slotsBefore = slotsSnapshot(state);
+      const slotsBefore = state.extras.slotsBeforeQualifyFlex || slotsSnapshot(state);
       state.extras.slotsBeforeQualifyFlex = slotsBefore;
       const missingBefore = countMissingCoreQualify(state);
-      const dateText = clientTextForHydrate(
-        looksLikeRobotTemplate(text) ? (freeClientText(text) || '') : text,
-      );
-      if (dateText) {
-        try {
-          const model = await getAiModel(botDbId, defaultModel);
-          currentModel = model;
-          const extracted = await extractClientQualify({
-            apiKey,
-            model,
-            text: dateText,
-            previousDate: state.savedMoveInDate || state.routingMoveInDate || null,
-            botId: botDbId,
-            portalId,
-          });
-          if (extracted.credits) m.credits += extracted.credits;
-          if (extracted.moveInDate) {
-            applyClientMoveInDate(state, extracted.moveInDate, extracted.moveInWindowEnd ?? null);
-          }
-          applyClientQualifyExtract(state, extracted);
-          state.extras.lastQualifyAreaNamed = Array.isArray(extracted.area) && extracted.area.length > 0;
-        } catch (err) {
-          console.error('ol-bot qualify extract failed', {
-            botSlug,
-            dialogId,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
-      }
       hydrateStateFromText(state, text, {
         postponedFromDate: live.postponedFromDate,
         allowedScenarios,
@@ -1953,6 +2086,40 @@ export function createBotWorker(config) {
       if (state.unitNumber && state.unitLookupStatus === 'found') {
         const hit = ensureUnitCatalogLookup(state);
         if (hit) buildUnitQuote(state, hit);
+      }
+      if (!state.unitNumber && listingAmount) {
+        const hits = findCatalogByListedPrice(portalId, listingAmount);
+        state.extras.listingPriceAmount = listingAmount;
+        state.extras.listingPriceHits = hits.length;
+        if (hits.length === 1) {
+          const found = applyCatalogUnitToState(state, hits[0]);
+          if (found) buildUnitQuote(state, found);
+        } else if (!state.extras.listingPriceNoticeSent) {
+          const lang = resolveReplyLang(state, text);
+          const currency = String(state.extras?.currency || '').trim();
+          const priceLabel = currency ? `${listingAmount} ${currency}` : String(listingAmount);
+          const body = hits.length === 0
+            ? (lang === 'ru'
+              ? `В текущем каталоге нет объекта за ${priceLabel}. Пришлите название, номер или ссылку.`
+              : lang === 'yue'
+                ? `而家目錄冇 ${priceLabel} 嘅單位。請傳單位名稱、編號或者連結。`
+                : `There is currently no unit at ${priceLabel} in the catalog. Please send the apartment name, number, or link.`)
+            : (lang === 'ru'
+              ? `В каталоге несколько объектов за ${priceLabel}. Пришлите название, номер или ссылку.`
+              : lang === 'yue'
+                ? `目錄有幾個 ${priceLabel} 嘅單位。請傳單位名稱、編號或者連結。`
+                : `Several catalog units are listed at ${priceLabel}. Please send the apartment name, number, or link.`);
+          const notice = await ensureClientOpening(state, lang, body);
+          await deliver(dialogId, state, { message: notice, keyboard: await operatorKeyboard() });
+          state.transcript.push(`Bot: ${notice}`);
+          state.introduced = true;
+          state.extras.listingPriceNoticeSent = true;
+          m.responses.push(Math.round((Date.now() - started) / 1000));
+          await ensureChatConnected(state, dialogId, text, 'listing_price_lookup');
+          await markEarlyClientTurn(state, started, notice, 'listing_price_lookup');
+          await persistClientTurn(state, dialogId, chatId, text, notice, 'listing_price_lookup', started);
+          return;
+        }
       }
 
       const slotsAfter = state.extras.slotsAfterHydrate || {};
@@ -1989,12 +2156,11 @@ export function createBotWorker(config) {
       return;
     }
 
-    const operatorAskEarly = looksLikeRobotTemplate(text) ? freeClientText(text) : text;
-    if (wantsOperator(operatorAskEarly) || wantsBookingHandoff(operatorAskEarly)) {
+    if (clientIntentFlag(state, 'wantsOperator') || clientIntentFlag(state, 'wantsBooking')) {
       const lang = resolveReplyLang(state, text);
       const notify = await ensureClientOpening(state, lang, await clientNotice('handoff', lang));
       state.introduced = true;
-      const reason = wantsOperator(operatorAskEarly) ? 'requested_by_user' : 'booking_confirmed';
+      const reason = clientIntentFlag(state, 'wantsOperator') ? 'requested_by_user' : 'booking_confirmed';
       await persistClientTurn(state, dialogId, chatId, text, notify, reason, started);
       await runTerminal(dialogId, chatId, state, 'A', reason, notify);
       return;
@@ -2003,7 +2169,7 @@ export function createBotWorker(config) {
     if (
       !state.handedOff
       && text
-      && looksLikeImageMention(text)
+      && looksLikeImageMention(state)
       && !textHasListingHint(text)
     ) {
       const lang = resolveReplyLang(state, text);
@@ -2034,7 +2200,7 @@ export function createBotWorker(config) {
     if (
       botSlug === 'colife-hong-kong'
       && (state.activeScenario === 'non_target' || state.category === 'non_target')
-      && looksLikeJobIntent(text)
+      && state.extras?.leadIntent === 'recruiting'
       && !state.extras?.tenantIssue
     ) {
       const lang = resolveReplyLang(state, text);
@@ -2142,7 +2308,7 @@ export function createBotWorker(config) {
     if (userTurns <= 1 && needsOpeningGreeting(state, text)) {
       const lang = resolveReplyLang(state, text);
       const greeting = await clientNotice('greeting', lang);
-      const bareHi = isBareGreeting(text) && !openingGreetingHasKnownSlots(state);
+      const bareHi = clientIntentFlag(state, 'greetingOnly') && !openingGreetingHasKnownSlots(state);
       if (bareHi) {
         await deliver(dialogId, state, { message: greeting, keyboard: await operatorKeyboard() });
         state.transcript.push(`Bot: ${greeting}`);
@@ -2174,6 +2340,13 @@ export function createBotWorker(config) {
     }
 
     const slotsNow = slotsSnapshot(state);
+    if (
+      state.extras?.qualifyFlexOffered
+      && qualifySlotsChanged(state.extras?.slotsBeforeQualifyFlex, slotsNow)
+    ) {
+      state.extras.qualifyFlexOffered = false;
+      state.extras.qualifyFlexOffer = false;
+    }
     if (!looksLikeRobotTemplate(text) && qualifyRefusalDue(state, text)) {
       const lang = resolveReplyLang(state, text);
       state.extras.qualifyRefused = true;
@@ -2183,17 +2356,29 @@ export function createBotWorker(config) {
       await runTerminal(dialogId, chatId, state, 'A', 'qualify_refusal', notify);
       return;
     }
+    if (lastBotUtterance(state)) {
+      try {
+        await classifyBotReplyForText(state, lastBotUtterance(state));
+      } catch (err) {
+        console.error('ol-bot last bot reply classify failed', {
+          botSlug,
+          dialogId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
     if (
       !looksLikeRobotTemplate(text)
-      && unansweredQualifyFlexDue(
+      && await unansweredQualifyFlexDue(
         state,
         userTurns,
         state.extras?.slotsBeforeQualifyFlex,
         slotsNow,
+        lastBotUtterance(state),
       )
     ) {
       const lang = resolveReplyLang(state, text);
-      if (state.extras?.qualifyFlexOffered && looksLikeAffirmative(text)) {
+      if (state.extras?.qualifyFlexOffered && clientIntentFlag(state, 'affirmative')) {
         const notify = await clientNotice('handoff', lang);
         await markEarlyClientTurn(state, started, notify, 'qualify_flex_accepted');
         await persistClientTurn(state, dialogId, chatId, text, notify, 'qualify_flex_accepted', started);
@@ -2202,9 +2387,20 @@ export function createBotWorker(config) {
       }
       if (
         state.extras?.qualifyFlexOffered
-        && (looksLikeNegative(text) || looksLikeOfferReject(text))
+        && (clientIntentFlag(state, 'negative') || clientIntentFlag(state, 'offerReject'))
       ) {
         state.extras.awaitingOfferFeedback = true;
+      } else if (
+        state.extras?.qualifyFlexOffered
+        && (clientIntentFlag(state, 'moreOptions') || clientIntentFlag(state, 'allOptions'))
+      ) {
+        state.extras.qualifyFlexOffered = false;
+        state.extras.qualifyFlexOffer = false;
+        if (!(Array.isArray(state.area) && state.area.length && Boolean(state.extras?.lastQualifyAreaNamed))) {
+          state.area = [];
+        }
+        await offerQualifyFlexPack(state, dialogId, chatId, text, lang, started);
+        return;
       } else if (state.extras?.qualifyFlexOffered) {
         const notify = await clientNotice('handoff', lang);
         await markEarlyClientTurn(state, started, notify, 'qualify_flex_unanswered');
@@ -2212,29 +2408,7 @@ export function createBotWorker(config) {
         await runTerminal(dialogId, chatId, state, 'A', 'qualify_flex_unanswered', notify);
         return;
       } else {
-        const types = coerceTypesForApartmentIntent(state, state.types || []);
-        const found = searchQualifyFlexOffers(state, loadOfferApartments(portalId), types);
-        const rows = found.apartments || [];
-        if (rows.length) {
-          state.extras.qualifyFlexOffer = true;
-          state.extras.qualifyFlexOffered = true;
-          const options = formatQualifyFlexOptions(rows, String(state.extras?.currency || ''));
-          const terms = qualifyFlexTerms(state, rows, lang);
-          const notice = await clientNotice('qualify_flex_offer', lang, { options, terms });
-          await deliver(dialogId, state, { message: notice, keyboard: await operatorKeyboard() });
-          const sent = prepareClientAnswer(notice, lang) || notice;
-          state.transcript.push(`Bot: ${sent}`);
-          state.introduced = true;
-          m.responses.push(Math.round((Date.now() - started) / 1000));
-          await ensureChatConnected(state, dialogId, text, 'qualify_flex_offer');
-          await markEarlyClientTurn(state, started, sent, 'qualify_flex_offer');
-          await persistClientTurn(state, dialogId, chatId, text, sent, 'qualify_flex_offer', started);
-          return;
-        }
-        const notify = await clientNotice('handoff', lang);
-        await markEarlyClientTurn(state, started, notify, 'qualify_flex_empty');
-        await persistClientTurn(state, dialogId, chatId, text, notify, 'qualify_flex_empty', started);
-        await runTerminal(dialogId, chatId, state, 'A', 'qualify_flex_empty', notify);
+        await offerQualifyFlexPack(state, dialogId, chatId, text, lang, started);
         return;
       }
     }
@@ -2457,7 +2631,7 @@ export function createBotWorker(config) {
       );
     }
     instructionParts.push(
-      'HARD RULE — noisy / typo / informal client text is not a missing field. Runtime already extracted move-in, budget, stay, type, area and residents before gates and saved only values that passed code checks. Use Dialog state. Do not invent or replace those slots through tools. Re-ask only when the saved field is empty. Never invent a date or number when fully unclear. set_move_in_date writes the saved calendar date to CRM and must not change it. Do not call set_move_in_date to invent or replace a move-in. Do not invent a move-in when Dialog state has none. during a month without a day is unclear. Early is days 1–10, mid is 10–20, late is 20–30 or month end. Beginning, in, from, or a bare month is the 1st. Ambiguous slash dates stay empty. on my way is not a move-in date.',
+      'HARD RULE — noisy / typo / informal client text is not a missing field. Runtime already extracted move-in, budget, stay, type, area and residents before gates and saved only values that passed code checks. Use Dialog state. Do not invent or replace those slots through tools. Re-ask only when the saved field is empty. Never invent a date or number when fully unclear. set_move_in_date writes the saved calendar date to CRM and must not change it. Do not call set_move_in_date to invent or replace a move-in. Do not invent a move-in when Dialog state has none. during a month without a day is unclear. Around a named month without a day, such as around April next year, is not a date. Early is days 1–10, mid is 10–20, late is 20–30 or month end. Beginning, in, from, or a bare month is the 1st. Ambiguous slash dates stay empty. on my way is not a move-in date. A listing price the client asked about is not a budget; runtime already checked catalog availability for that price. Do not ask the same still-missing qualify question that the previous bot message already asked.',
     );
     if (state.statusConnected) {
       instructionParts.push(
@@ -2470,7 +2644,7 @@ export function createBotWorker(config) {
     }
     if (state.activeScenario === 'out_of_budget' || state.category === 'out_of_budget') {
       instructionParts.push(
-        'Out of budget: get_min_price, then search_apartments and offer the closest catalog options even if they are above budget, a different stay, date, or type. If the shown options use a different stay, date, or type, open with that you can offer options with a different stay length / move-in date / type, then list price and short description, and ask how the option looks. If every shown option is above the saved budget and stay/date/type did not change, open with that you can offer options slightly above the budget, then list price and short description, and ask how the option looks. Do not ask the client to raise the budget or change stay/date/type before they see options. If search_apartments returns no options, call it again in this same turn: runtime changes the next catalog filter. Repeat until options appear or the flexible search finishes. Ladder after a reject: other districts → date → type down to studio. Every search option needs a link. Do not leave_chat before studio step unless client asks for a human.',
+        'Out of budget: get_min_price, then search_apartments and offer the closest catalog options even if they are above budget, a different stay, date, or type. If the shown options use a different stay, date, or type, open with that you can offer options with a different stay length / move-in date / type, then list price and short description, and ask how the option looks. If every shown option is also above the saved budget, also say that you can offer options above the budget; say slightly above only when every shown price is within 20% of the saved budget. If every shown option is above the saved budget and stay/date/type did not change, open with that you can offer options above the budget, then list price and short description, and ask how the option looks. Do not ask the client to raise the budget or change stay/date/type before they see options. If search_apartments returns no options, call it again in this same turn: runtime changes the next catalog filter. Repeat until options appear or the flexible search finishes. Ladder after a reject: other districts → date → type down to studio. Every search option needs a link. Do not leave_chat before studio step unless client asks for a human.',
       );
     }
     instructionParts.push([
@@ -2496,9 +2670,12 @@ export function createBotWorker(config) {
       'Never offer to book/view yourself («I can proceed with booking», «shall I book for you»). Booking/viewing confirm («can I book», «book it», «берём», «забронировать») → skill:client_notices#handoff + leave_chat / terminal A immediately.',
       'Never send chain-of-thought / internal reasoning / tool plans to the client — only make_answer / notices.',
       'If client intent is genuinely unclear for rental qualify/search/unit (not a typo you can normalize), do not invent — notices#handoff + leave_chat / terminal A.',
-      'Sharing/room with residents other than alone: search without filtering by resident count, show catalog options, then say unique conditions (residents, private bath, etc.) will be confirmed by a specialist and leave_chat / terminal A.',
+      occupancySearchMinPrice(2, currency) > 0
+        ? `Two or more residents keep catalog options priced at or above ${occupancySearchMinPrice(2, currency)} HKD, including Single rooms that fit that floor. After showing options, say a manager will confirm whether the chosen options are available for this number of people, and ask which option they want. Do not leave_chat until the client asks for a viewing, booking, or a human.`
+        : 'Two or more residents: after showing options, say a manager will confirm whether the chosen options are available for this number of people, and ask which option they want. Do not leave_chat until the client asks for a viewing, booking, or a human.',
+      'If the client asks a knowledge-base question such as a discount, promo, long stay, or WhatsApp/contact channel, answer that question first from memory, then ask the next missing qualify field. Do not replace that answer with only the missing-field question. A WhatsApp question is not non_target. A question about the minimum stay or the shortest stay is not a long-stay question: answer 30 days from memory.',
       'Qualify fast: ask ALL still-missing of move_in / period / type / budget in ONE client message (compound OK). At most TWO question marks; never 1./2./3. three-item questionnaires. Skip fields already in Dialog state. Area is never asked. After search offers: at most one closing question.',
-      'Hard limit: make_answer must not echo or judge the client utterance (no «понятно/завтра срочно/отлично» openers); go straight to the next missing question(s) or instructed action.',
+      'Hard limit: make_answer must not echo or judge the client utterance (no «понятно/завтра срочно/отлично» openers). If the client asked a knowledge-base question, answer it first, then go to the next missing question(s) or instructed action.',
       'Bare Yes/Да without unit context → short hello + move-in (and other missing qualify fields if useful) only.',
     ].join(' '));
     const system = instructionParts.filter(Boolean).join('\n\n');
@@ -2516,6 +2693,7 @@ export function createBotWorker(config) {
 
     const model = await getAiModel(botDbId, defaultModel);
     currentModel = model;
+    state.extras.aiModel = model;
     let finalText = '';
     /** @type {Error|null} */
     let aiError = null;
@@ -2767,7 +2945,7 @@ export function createBotWorker(config) {
     if (rawFinal && !sentAnswers.length) {
       const parsed = parseModelReply(rawFinal);
       if (parsed.handoff) {
-        const handoffGate = assertHandoffAllowed(state, 'model_handoff', runtime);
+        const handoffGate = await assertHandoffAllowed(state, 'model_handoff', runtime);
         if (!handoffGate) {
           runtime.pendingHandoff = runtime.pendingHandoff || {
             mode: 'A',
@@ -2776,10 +2954,10 @@ export function createBotWorker(config) {
         }
       }
       if (parsed.scenario) state.activeScenario = parsed.scenario;
-      let guarded = guardMakeAnswer(state, parsed.answer || '', runtime);
+      let guarded = await guardMakeAnswer(state, parsed.answer || '', runtime);
       if (!guarded.ok && guarded.error === 'links_required') {
         const patched = `${String(parsed.answer || '').trim()}\n${(runtime.lastSearchLinks || []).join('\n')}`.trim();
-        guarded = guardMakeAnswer(state, patched, runtime);
+        guarded = await guardMakeAnswer(state, patched, runtime);
       }
       let answer = guarded.ok
         ? await clientSafeAnswer(guarded.text, state.language)
@@ -2797,7 +2975,7 @@ export function createBotWorker(config) {
           state.transcript.push(`Bot: ${answer}`);
           state.introduced = true;
           sentAnswers.push(answer);
-          if (oobSharingAskDue(state) && looksLikeOobSharingAsk(answer)) {
+          if (oobSharingAskDue(state) && looksLikeOobSharingAsk(state, answer)) {
             state.extras.oobSharingAsked = true;
           }
         }
@@ -2865,10 +3043,10 @@ export function createBotWorker(config) {
             const retryRaw = String(retryChoice.content || '').trim();
             if (!retryRaw) break;
             const retryParsed = parseModelReply(retryRaw);
-            let retryGuarded = guardMakeAnswer(state, retryParsed.answer || retryRaw, runtime);
+            let retryGuarded = await guardMakeAnswer(state, retryParsed.answer || retryRaw, runtime);
             if (!retryGuarded.ok && retryGuarded.error === 'links_required') {
               const patched = `${String(retryParsed.answer || retryRaw).trim()}\n${(runtime.lastSearchLinks || []).join('\n')}`.trim();
-              retryGuarded = guardMakeAnswer(state, patched, runtime);
+              retryGuarded = await guardMakeAnswer(state, patched, runtime);
             }
             if (retryGuarded.ok) {
               runtime.pendingAnswers = [retryGuarded.text];
@@ -2907,7 +3085,7 @@ export function createBotWorker(config) {
           state.transcript.push(`Bot: ${retryAnswer}`);
           state.introduced = true;
           sentAnswers.push(retryAnswer);
-          if (oobSharingAskDue(state) && looksLikeOobSharingAsk(retryAnswer)) {
+          if (oobSharingAskDue(state) && looksLikeOobSharingAsk(state, retryAnswer)) {
             state.extras.oobSharingAsked = true;
           }
         }
@@ -2958,7 +3136,7 @@ export function createBotWorker(config) {
       } else if (
         (state.activeScenario === 'postponed' || state.category === 'postponed')
         && state.extras?.postponedNoticeSent
-        && (state.extras?.postponedKeepFar || looksLikeNegative(text))
+        && (state.extras?.postponedKeepFar || clientIntentFlag(state, 'negative'))
       ) {
         notice = await clientNotice('postponed_goodbye', lang);
         state.extras.postponedKeepFar = true;
@@ -3014,7 +3192,7 @@ export function createBotWorker(config) {
           safetyTag = 'unit_empty_reply_safety';
         }
       } else if (state.unitLookupStatus === 'not_found' && state.unitNumber) {
-        const missKey = nextMissingQualifyNoticeKey(state);
+        const missKey = await nextUnrepeatedQualifyNoticeKey(state);
         if (state.extras?.lastSearchNotFound) {
           const safety = await emptySearchSafetyReply(state, lang, clientNotice);
           notice = safety.notice;
@@ -3043,18 +3221,30 @@ export function createBotWorker(config) {
         const gate = handoffSearchGate(state);
         reaskKey = gate?.error === 'offer_feedback_required'
           ? 'ask_offer_feedback'
-          : nextMissingQualifyNoticeKey(state);
+          : await nextUnrepeatedQualifyNoticeKey(state);
         notice = await clientNotice(reaskKey, lang);
+        if (clientKbQuestion(state) === 'long_stay') {
+          const stayLead = lang === 'ru'
+            ? 'Да, срок аренды от 1 до 12 месяцев.'
+            : lang === 'yue'
+              ? '可以，租期一般係 1 至 12 個月。'
+              : 'Yes, stays can be from 1 to 12 months.';
+          notice = `${stayLead}\n\n${notice}`.trim();
+        }
         safetyTag = 'search_gate_empty_reply_safety';
       } else if (!state.introduced) {
         notice = await clientNotice('greeting', lang);
         safetyTag = 'greeting_empty_reply_safety';
+      } else if (state.activeScenario === 'non_target' || state.category === 'non_target') {
+        notice = await clientNotice('goodbye', lang);
+        runtime.pendingHandoff = { mode: 'A', reason: 'non_target' };
+        safetyTag = 'non_target_empty_reply_safety';
       } else {
-        const emptyGate = assertHandoffAllowed(state, 'empty_reply');
+        const emptyGate = await assertHandoffAllowed(state, 'empty_reply');
         if (emptyGate) {
           reaskKey = emptyGate.error === 'offer_feedback_required'
             ? 'ask_offer_feedback'
-            : nextMissingQualifyNoticeKey(state);
+            : await nextUnrepeatedQualifyNoticeKey(state);
           notice = await clientNotice(reaskKey, lang);
           safetyTag = `empty_reply_blocked:${emptyGate.error}`;
         } else {
@@ -3144,8 +3334,10 @@ export function createBotWorker(config) {
       slots_end: slotsSnapshot(state),
       safety_tag: runtime.safetyTag || null,
       reask_key: runtime.reaskKey || null,
+      asked_fields: await persistedAskedFields(state, clientAnswer),
       filters: qualifyFiltersFromState(state),
     };
+    takeAskedQualifyCredits(state, m);
     state.extras.lastTurn = {
       reply: clientAnswer,
       meta: turnMeta,
@@ -3161,6 +3353,7 @@ export function createBotWorker(config) {
         responseSec: elapsed,
         credits: m.credits,
         meta: turnMeta,
+        userMeta: turnUserMeta(state),
         persistUser: !userTurnPersisted,
       });
 
@@ -3188,16 +3381,6 @@ export function createBotWorker(config) {
     }
 
     if (
-      state.extras?.sharingMultiResidentHandoff
-      && sentAnswers.length
-      && !runtime.pendingHandoff
-      && !state.handedOff
-    ) {
-      runtime.pendingHandoff = { mode: 'A', reason: 'sharing_multi_resident' };
-      state.extras.sharingMultiResidentHandoff = false;
-    }
-
-    if (
       (emptySearchHandoffDue(state) || oobCloseDue(state))
       && !oobSharingAskDue(state)
       && !runtime.pendingHandoff
@@ -3210,15 +3393,18 @@ export function createBotWorker(config) {
       const mode = runtime.pendingHandoff?.mode || 'A';
       const reason = runtime.pendingHandoff?.reason || 'leave_chat';
       const isNonTarget = state.activeScenario === 'non_target' || state.category === 'non_target';
-      const alreadyBye = sentAnswers.some((a) => looksLikeGoodbye(a))
-        || runtime.pendingAnswers.some((a) => looksLikeGoodbye(a));
+      for (const sent of [...sentAnswers, ...(runtime.pendingAnswers || [])]) {
+        if (sent) await classifyBotReplyForText(state, sent);
+      }
+      const alreadyBye = sentAnswers.some((a) => looksLikeGoodbye(state, a))
+        || runtime.pendingAnswers.some((a) => looksLikeGoodbye(state, a));
       if (isNonTarget && !alreadyBye) {
         const bye = await clientNotice('goodbye', state.language || 'en');
         await deliver(dialogId, state, { message: bye, keyboard: await operatorKeyboard() });
         state.transcript.push(`Bot: ${bye}`);
         sentAnswers.push(bye);
       }
-      const alreadyHandoff = sentAnswers.some((a) => /specialist|operator|manager|специалист|оператор|менеджер|connect/i.test(a));
+      const alreadyHandoff = sentAnswers.some((a) => classifiedBotReplyActs(state, a).handoff);
       const needNotify = mode === 'A' && (
         reason === 'sharing_multi_resident'
         || reason === 'qualify_stall'
@@ -3388,6 +3574,16 @@ export function createBotWorker(config) {
     const fileId = opts.fileId != null && String(opts.fileId).trim() !== ''
       ? [String(opts.fileId).trim()]
       : null;
+    if (!fileId && isConnectorNonClientMessage(userText)) {
+      return {
+        ok: true,
+        reply: '',
+        skipped: true,
+        sessionId: sid,
+        queued: false,
+        debounce_ms: 0,
+      };
+    }
     const event = {
       type: 'ONIMBOTV2MESSAGEADD',
       eventId: `sandbox-${botSlug}-${sid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,

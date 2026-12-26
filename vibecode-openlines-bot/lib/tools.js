@@ -6,7 +6,6 @@ import {
   daysToCheckinFromMoveInDate,
   getPriceToCheck,
   addMonthsToMoveInDate,
-  clientAreaFlexible,
   mergeSearchExcludeIds,
   calendarMoveInDate,
   upcomingClientMoveInDate,
@@ -17,11 +16,10 @@ import {
   searchApartments,
   catalogMoveInMissKind,
   unitFitsMoveIn,
-  wantsMoreCatalogOptions,
-  wantsAllCatalogOptions,
   catalogSearchLimit,
   budgetPriceForSearch,
   extractApartmentIdsFromUrl,
+  extractHttpUrls,
   refreshEmptySearchProbe,
   emptySearchProbeInstruction,
   emptySearchHandoffDue,
@@ -33,6 +31,8 @@ import {
   nextEmptySearchLadderSteps,
   applyEmptySearchLadderStep,
   emptySearchLadderOffer,
+  oobRejectLadderDue,
+  nextOobRejectLadderSteps,
 } from './searchApartment.js';
 import { bucketEscalateReason } from './analytics.js';
 import {
@@ -45,14 +45,16 @@ import {
   isUnitInFocus,
   namedUnitFromDialog,
   loadScenarioNames,
-  looksLikeNonTarget,
-  looksLikePostponedNotice,
-  looksLikeShortTermNotice,
   resolveApartmentType,
   roomsFromCatalogType,
   scenarioForCategory,
 } from './scenarios.js';
-import { coerceTypesForApartmentIntent, isWholeApartmentIntent } from './types.js';
+import {
+  coerceTypesForApartmentIntent,
+  isWholeApartmentIntent,
+  occupancyGuestCount,
+  occupancySearchMinPrice,
+} from './types.js';
 import {
   crmWritesAllowed,
   writeCategory,
@@ -60,9 +62,11 @@ import {
   writeLeaveSnapshot,
   writeMoveInDate,
 } from './crm.js';
-import { looksLikeOfferReject, wantsBookingHandoff, wantsOperator } from './reply.js';
+import { clientIntentFlag } from './clientIntent.js';
+import { classifiedBotReplyActs, classifyBotReplyForText } from './askedQualifyFields.js';
 import {
   guardMakeAnswer,
+  overBudgetOfferCaption,
   nextOobTypeDown,
   oobApartmentLadderExhausted,
   oobSharingAskDue,
@@ -111,14 +115,21 @@ export function findByUnitNumber(unitNumber, apartments) {
  * @param {number|null|undefined} [portalId]
  * @param {number|null|undefined} [period] stay length in months
  * @param {string|null|undefined} [moveInDate]
+ * @param {number|null|undefined} [guests]
+ * @param {string|null|undefined} [currency]
  * @returns {{ min_price?: number, count?: number, period?: number|null, error?: string }}
  */
-export function getMinPrice(types, portalId = null, period = null, moveInDate = null) {
+export function getMinPrice(types, portalId = null, period = null, moveInDate = null, guests = null, currency = null) {
   const apartments = loadOfferApartments(portalId);
-  let pool = apartments;
+  const floor = occupancySearchMinPrice(guests, currency);
+  let pool = apartments.filter((item) => {
+    if (!(floor > 0)) return true;
+    const price = budgetPriceForSearch(item, period);
+    return Number.isFinite(price) && price >= floor;
+  });
   if (Array.isArray(types) && types.length) {
     const wanted = new Set(types.map(Number));
-    pool = apartments.filter((item) => wanted.has(roomsFromCatalogType(item.type)));
+    pool = pool.filter((item) => wanted.has(roomsFromCatalogType(item.type)));
   }
   const stay = period != null && Number(period) > 0 ? Number(period) : null;
   const moveIn = calendarMoveInDate(moveInDate) || calendarMoveInDate(new Date().toISOString().slice(0, 10));
@@ -138,12 +149,16 @@ export function getMinPrice(types, portalId = null, period = null, moveInDate = 
  *
  * @param {number|null|undefined} portalId
  * @param {number|null|undefined} period
+ * @param {number|null|undefined} [guests]
+ * @param {string|null|undefined} [currency]
  * @returns {number|null}
  */
-export function catalogGeneralMinPrice(portalId, period = null) {
+export function catalogGeneralMinPrice(portalId, period = null, guests = null, currency = null) {
   const stay = period != null && Number(period) > 0 ? Number(period) : null;
+  const floor = occupancySearchMinPrice(guests, currency);
   const prices = loadOfferApartments(portalId)
     .map((item) => budgetPriceForSearch(item, stay))
+    .filter((n) => !(floor > 0) || n >= floor)
     .filter((n) => Number.isFinite(n) && n > 0);
   if (!prices.length) return null;
   return Math.min(...prices);
@@ -209,6 +224,22 @@ export function applyCatalogUnitToState(state, found) {
   if (rooms != null && !state.types.length) state.types = [rooms];
   if (found.area && !state.area.length) state.area = [String(found.area)];
   return found;
+}
+
+/**
+ * Catalog units whose headline or ladder price equals the named listing amount.
+ *
+ * @param {number|null|undefined} portalId
+ * @param {number} amount
+ * @returns {object[]}
+ */
+export function findCatalogByListedPrice(portalId, amount) {
+  const n = Math.round(Number(amount));
+  if (!Number.isFinite(n) || n <= 0) return [];
+  return loadOfferApartments(portalId).filter((item) => {
+    if (Math.round(Number(item.price)) === n) return true;
+    return convertPriceVariants(item).some((row) => Math.round(Number(row.price)) === n);
+  });
 }
 
 /**
@@ -286,9 +317,6 @@ export function buildUnitQuote(state, found) {
   return quote;
 }
 
-const HANDOFF_NOTICE_RE =
-  /подключа|перевед|передаю|менеджер|специалист|оператор|connect(ing)? you|specialist|transfer(ring)? you|manager(?:\s+who)?/i;
-
 /**
  * Append catalog lines for search hits missing from the client answer.
  *
@@ -301,7 +329,7 @@ function appendMissingSearchLinks(text, runtime) {
   const rows = Array.isArray(runtime?.lastSearchApartments) ? runtime.lastSearchApartments : [];
   if (!links.length) return String(text || '');
   const answerIds = new Set();
-  const urls = String(text || '').match(/https?:\/\/[^\s)\]]+/g) || [];
+  const urls = extractHttpUrls(text);
   for (const raw of urls) {
     for (const id of extractApartmentIdsFromUrl(raw)) answerIds.add(id);
   }
@@ -390,7 +418,7 @@ function lastUserUtterance(state) {
  * @param {string|null|undefined} [leaveReason]
  * @returns {null|{ ok: false, blocked: true, error: string, agentInstruction: string }}
  */
-export function assertHandoffAllowed(state, leaveReason = null, runtime = null) {
+export async function assertHandoffAllowed(state, leaveReason = null, runtime = null, candidateText = '') {
   if (isCatalogUnitConfirmed(state)) {
     const hit = ensureUnitCatalogLookup(state);
     if (hit) buildUnitQuote(state, hit);
@@ -401,7 +429,7 @@ export function assertHandoffAllowed(state, leaveReason = null, runtime = null) 
   if (oobGate) return oobGate;
   const sharingGate = sharingLeaveGate(state, leaveReason);
   if (sharingGate) return sharingGate;
-  const byeGate = nonTargetGoodbyeGate(state, runtime);
+  const byeGate = await nonTargetGoodbyeGate(state, runtime, candidateText);
   if (byeGate) return byeGate;
   return handoffSearchGate(state, leaveReason);
 }
@@ -409,11 +437,10 @@ export function assertHandoffAllowed(state, leaveReason = null, runtime = null) 
 export function handoffSearchGate(state, leaveReason = null) {
   const scenario = state.activeScenario || '';
   const category = state.category || '';
-  const lastUser = lastUserUtterance(state);
   if (scenario === 'corporate_accommodation' || category === 'corporate_accommodation') {
-    if (wantsOperator(lastUser)) return null;
-    const reason = String(leaveReason || '');
-    if (/корпоративн|corporate\s+(accommodation|housing|placement|specialist)/i.test(reason)) {
+    if (clientIntentFlag(state, 'wantsOperator')) return null;
+    const reason = String(leaveReason || '').trim();
+    if (reason === 'corporate_accommodation' || reason === 'corporate') {
       return null;
     }
     return {
@@ -421,14 +448,14 @@ export function handoffSearchGate(state, leaveReason = null) {
       blocked: true,
       error: 'corporate_handoff_reason_required',
       agentInstruction:
-        'Corporate accommodation: leave_chat only if the client asked for a human, or with reason like «передаю специалисту по корпоративному размещению». Do not require catalog search.',
+        'Corporate accommodation: leave_chat only if the client asked for a human, or with reason corporate_accommodation. Do not require catalog search.',
     };
   }
   if (TERMINAL_HANDOFF_OK.has(scenario) || TERMINAL_HANDOFF_OK.has(category)) {
     if (
       state.extras?.routedByCode
       || state.extras?.tenantIssue
-      || wantsOperator(lastUser)
+      || clientIntentFlag(state, 'wantsOperator')
     ) {
       return null;
     }
@@ -443,7 +470,7 @@ export function handoffSearchGate(state, leaveReason = null) {
   if (state.extras?.catalogEmpty) return null;
   if (emptySearchHandoffDue(state)) return null;
   if (isCatalogUnitConfirmed(state)) {
-    if (wantsOperator(lastUser) || wantsBookingHandoff(lastUser)) return null;
+    if (clientIntentFlag(state, 'wantsOperator') || clientIntentFlag(state, 'wantsBooking')) return null;
     return {
       ok: false,
       blocked: true,
@@ -455,7 +482,7 @@ export function handoffSearchGate(state, leaveReason = null) {
 
   const attempts = Number(state.searchAttempts) || 0;
   const shown = (state.shownLinks || []).length > 0;
-  const rejected = looksLikeOfferReject(lastUser);
+  const rejected = clientIntentFlag(state, 'offerReject');
 
   if (
     shown
@@ -476,12 +503,14 @@ export function handoffSearchGate(state, leaveReason = null) {
       };
     }
     if (!state.extras?.lastSearchNotFound && state.extras?.offerFeedbackDone) {
+      const oob = state.activeScenario === 'out_of_budget' || state.category === 'out_of_budget';
       return {
         ok: false,
         blocked: true,
         error: 'next_options_required',
-        agentInstruction:
-          'Client said what does not fit. Call search_apartments with exclude_ids of already shown apartments and offer the next matches. Do not leave_chat.',
+        agentInstruction: oob
+          ? 'Client rejected the out-of-budget options. Call search_apartments. Runtime will continue the OOB ladder: other districts, another stay, then the next lower type. Do not offer a more expensive pack of the same type. Do not leave_chat.'
+          : 'Client said what does not fit. Call search_apartments with exclude_ids of already shown apartments and offer the next matches. Do not leave_chat.',
       };
     }
     if (!state.extras?.flexApplied) {
@@ -549,10 +578,93 @@ export function handoffSearchGate(state, leaveReason = null) {
 }
 
 /**
+ * Walk the remaining OOB ladder after the client rejects a shown pack.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {object[]} catalog
+ * @param {import('./searchApartment.js').SearchApartmentsArgs} searchArgs
+ * @param {{ emptyOobRejectLadderSteps?: object[], emptyOobRejectLadderIndex?: number, emptySearchLadderDone?: boolean }|null|undefined} runtime
+ * @returns {object}
+ */
+function runOobRejectLadderSearch(state, catalog, searchArgs, runtime) {
+  const steps = Array.isArray(runtime?.emptyOobRejectLadderSteps)
+    ? runtime.emptyOobRejectLadderSteps
+    : nextOobRejectLadderSteps(state, catalog, searchArgs);
+  const apartmentOnly = isWholeApartmentIntent(state)
+    || (
+      (state.types || []).some((code) => [0, 1, 2, 3].includes(Number(code)))
+      && !(state.types || []).some((code) => Number(code) === 10 || Number(code) === 11)
+    );
+  let stayTried = Boolean(state.extras?.oobStayConsidered);
+  let stepIndex = Number(runtime?.emptyOobRejectLadderIndex || 0);
+  while (stepIndex < steps.length) {
+    const step = steps[stepIndex];
+    stepIndex += 1;
+    if (runtime) runtime.emptyOobRejectLadderIndex = stepIndex;
+    const roomStep = (step?.types || []).some((code) => Number(code) === 10 || Number(code) === 11);
+    const args = applyEmptySearchLadderStep({
+      ...searchArgs,
+      nextBatch: false,
+      skipTypeDown: true,
+      skipFallbackTypes: apartmentOnly && !roomStep,
+    }, step);
+    const hit = searchApartments(args, catalog);
+    if (step?.dropArea) {
+      state.area = [];
+      state.extras.areaFlexible = true;
+      state.extras.oobAreaDropped = true;
+    }
+    if (Number(step?.period) > 0) stayTried = true;
+    if ((step?.types || []).some((code) => Number(code) === 0)) {
+      state.extras.oobStudioOffered = true;
+    }
+    if (hit.apartments?.length) {
+      if (stayTried) state.extras.oobStayConsidered = true;
+      const offer = emptySearchLadderOffer(step, state, hit);
+      if (offer) {
+        decorateEmptySearchOffer(hit, offer);
+        hit.count = hit.apartments.length;
+        hit.emptySearchOffer = offer;
+        hit.agentInstruction = emptySearchOfferInstruction(offer, {
+          apartmentOnly,
+          wantedMoveIn: searchMoveInDate(state) || state.routingMoveInDate,
+          originalPeriod: state.period,
+          budget: state.budget,
+        });
+        state.extras.emptySearchOffered = offer;
+        state.extras.emptySearchProbe = offer;
+      } else if (step?.dropArea) {
+        const requestedArea = Array.isArray(searchArgs.area) ? searchArgs.area.filter(Boolean) : [];
+        hit.count = hit.apartments.length;
+        hit.areaRelaxed = true;
+        hit.requestedArea = requestedArea;
+        hit.agentInstruction = [
+          `No options in ${requestedArea.join(', ') || 'the named district'} for the current filters.`,
+          `Auto-searched other districts: N=${hit.apartments.length} option(s).`,
+          'Tell the client clearly that the named district has no free options, then offer these options from other districts.',
+          'Each option MUST include unit number + link + availableFrom + price + short description. Say how any over-budget alternative differs.',
+        ].join(' ');
+      }
+      return hit;
+    }
+  }
+  state.extras.oobStayConsidered = true;
+  if (!(state.area || []).length) state.extras.oobAreaDropped = true;
+  if (runtime) runtime.emptySearchLadderDone = true;
+  state.extras.lastSearchNotFound = true;
+  return {
+    error: 'not_found',
+    agentInstruction: oobSharingAskDue(state)
+      ? 'Apartment types are exhausted and budget is below the general catalog minimum. Say apartments/studios do not fit, then ask ONE question about a coliving room. Do not hand off yet.'
+      : 'OOB ladder finished with no further options. Say once that nothing fits the agreed filters and leave. Do not offer a more expensive pack of the same type.',
+  };
+}
+
+/**
  * @param {import('./state.js').DialogState} state
  * @param {string} name
  * @param {object} args
- * @param {{ pendingAnswers?: string[], pendingHandoff?: object|null, searchedThisTurn?: boolean, lastSearchResult?: object, searchCallsThisTurn?: number, emptySearchLadderSteps?: object[], emptySearchLadderIndex?: number, emptySearchLadderDone?: boolean, areaSearchTried?: boolean }} runtime
+ * @param {{ pendingAnswers?: string[], pendingHandoff?: object|null, searchedThisTurn?: boolean, lastSearchResult?: object, searchCallsThisTurn?: number, emptySearchLadderSteps?: object[], emptySearchLadderIndex?: number, emptySearchLadderDone?: boolean, emptyOobRejectLadderSteps?: object[], emptyOobRejectLadderIndex?: number, areaSearchTried?: boolean }} runtime
  * @returns {Promise<object>}
  */
 export async function executeTool(state, name, args, runtime) {
@@ -623,6 +735,14 @@ export async function executeTool(state, name, args, runtime) {
           'Ask apartment type (ask_type) before search_apartments. Do not search the mixed catalog without a type.',
       };
     }
+    if (!(Number(state.period) > 0) && !state.extras?.qualifyFlexOffer) {
+      return {
+        ok: false,
+        error: 'period_required',
+        agentInstruction:
+          'Ask how long they plan to stay before search_apartments. Do not search the catalog until stay length is known.',
+      };
+    }
     if (
       (state.shownLinks || []).length
       && state.extras?.awaitingOfferFeedback
@@ -664,10 +784,10 @@ export async function executeTool(state, name, args, runtime) {
       && Array.isArray(state.area)
       && state.area.length > 0;
     const dropArea = (
-      (clientAreaFlexible(lastUser) || state.extras?.areaFlexible)
+      (clientIntentFlag(state, 'areaFlexible') || state.extras?.areaFlexible)
       && !namedAreaThisTurn
     ) || (
-      (wantsMoreCatalogOptions(lastUser) || wantsAllCatalogOptions(lastUser))
+      (clientIntentFlag(state, 'moreOptions') || clientIntentFlag(state, 'allOptions'))
       && !namedAreaThisTurn
       && Boolean(state.extras?.lastSearchNotFound)
     );
@@ -683,7 +803,8 @@ export async function executeTool(state, name, args, runtime) {
     );
     if (typeLocked && searchTypes.length) state.types = searchTypes;
     const catalog = loadOfferApartments(portalId);
-    const catalogMin = catalogGeneralMinPrice(portalId, state.period);
+    const guests = occupancyGuestCount(state);
+    const catalogMin = catalogGeneralMinPrice(portalId, state.period, guests, state.extras?.currency);
     if (catalogMin != null) state.extras.catalogMinPrice = catalogMin;
     const originalSearchArgs = {
       area: dropArea ? [] : (state.area || []),
@@ -693,8 +814,10 @@ export async function executeTool(state, name, args, runtime) {
       exclude_ids: exclude,
       exclude_links: state.shownLinks || [],
       move_in_date: searchMoveInDate(state) || moveIn || state.routingMoveInDate,
-      maxResults: catalogSearchLimit(state.transcript, lastUser),
-      nextBatch: (state.shownLinks || []).length > 0,
+      maxResults: catalogSearchLimit(state),
+      nextBatch: (state.shownLinks || []).length > 0 && !oobRejectLadderDue(state),
+      guests: guests ?? undefined,
+      occupancyCurrency: String(state.extras?.currency || ''),
     };
     state.extras.lastSearchArgs = {
       area: originalSearchArgs.area,
@@ -702,12 +825,23 @@ export async function executeTool(state, name, args, runtime) {
       types: originalSearchArgs.types,
       period: originalSearchArgs.period,
       move_in_date: originalSearchArgs.move_in_date,
+      guests: originalSearchArgs.guests,
+      occupancyCurrency: originalSearchArgs.occupancyCurrency,
     };
     let searchArgs = applyOfferedEmptySearchFlex(
       originalSearchArgs,
       state.extras?.emptySearchOffered,
     );
     let ladderStep = null;
+    const oobRejectLadder = oobRejectLadderDue(state) && !continueEmptyLadder;
+    if (oobRejectLadder) {
+      searchArgs.nextBatch = false;
+      searchArgs.skipTypeDown = true;
+      if (runtime && !runtime.emptyOobRejectLadderSteps) {
+        runtime.emptyOobRejectLadderSteps = nextOobRejectLadderSteps(state, catalog, searchArgs);
+        runtime.emptyOobRejectLadderIndex = 0;
+      }
+    }
     if (continueEmptyLadder) {
       if (!runtime.emptySearchLadderSteps) {
         runtime.emptySearchLadderSteps = nextEmptySearchLadderSteps(state, catalog, searchArgs, {
@@ -730,7 +864,12 @@ export async function executeTool(state, name, args, runtime) {
       searchArgs = applyEmptySearchLadderStep(searchArgs, ladderStep);
       searchArgs.skipTypeDown = true;
     }
-    let result = searchApartments(searchArgs, catalog);
+    let result;
+    if (oobRejectLadder) {
+      result = runOobRejectLadderSearch(state, catalog, searchArgs, runtime);
+    } else {
+      result = searchApartments(searchArgs, catalog);
+    }
     if (runtime) runtime.searchCallsThisTurn = (Number(runtime.searchCallsThisTurn) || 0) + 1;
     if (result.apartments?.length && state.extras?.emptySearchOffered?.kind) {
       decorateEmptySearchOffer(result, state.extras.emptySearchOffered);
@@ -738,6 +877,7 @@ export async function executeTool(state, name, args, runtime) {
         apartmentOnly: isWholeApartmentIntent(state),
         wantedMoveIn: searchMoveInDate(state) || moveIn || state.routingMoveInDate,
         originalPeriod: state.period,
+        budget: state.budget,
       });
     }
     if (continueEmptyLadder && result.apartments?.length && ladderStep) {
@@ -749,6 +889,7 @@ export async function executeTool(state, name, args, runtime) {
           apartmentOnly: isWholeApartmentIntent(state),
           wantedMoveIn: searchMoveInDate(state) || moveIn || state.routingMoveInDate,
           originalPeriod: state.period,
+          budget: state.budget,
         });
         state.extras.emptySearchOffered = offer;
         state.extras.emptySearchProbe = offer;
@@ -763,7 +904,7 @@ export async function executeTool(state, name, args, runtime) {
           'Tell the client clearly that the named district has no free options, then offer these options from other districts.',
           'Each option MUST include unit number + link + availableFrom + price + short description. Say how any over-budget alternative differs.',
           isWholeApartmentIntent(state)
-            ? 'Keep apartment types only — do not offer Single/Ensuite/sharing.'
+            ? 'List rooms only if they are already in this search result as in-budget alternatives.'
             : '',
         ].filter(Boolean).join(' ');
         state.area = [];
@@ -792,7 +933,8 @@ export async function executeTool(state, name, args, runtime) {
       : null;
     const dateFlexAllowed = !(datedInventory?.apartments || []).length;
     if (
-      !continueEmptyLadder
+      !oobRejectLadder
+      && !continueEmptyLadder
       && result.error === 'not_found'
       && wantedMoveIn
       && dateFlexAllowed
@@ -818,7 +960,7 @@ export async function executeTool(state, name, args, runtime) {
             'Tell the client clearly that nothing is free on their date, then offer these as close to their move-in date (+1 month).',
             'Open with: I can offer options with a different move-in date. Each option MUST include unit number + link + availableFrom + price + short description. Ask how the option looks. Do not rewrite the saved move-in until the client accepts.',
             isWholeApartmentIntent(state)
-              ? 'Keep apartment types only — do not offer Single/Ensuite/sharing.'
+              ? 'List rooms only if they are already in this search result as in-budget alternatives.'
               : '',
           ].filter(Boolean).join(' ');
           result = flexed;
@@ -837,7 +979,7 @@ export async function executeTool(state, name, args, runtime) {
     }
     const requestedArea = Array.isArray(searchArgs.area) ? searchArgs.area.filter(Boolean) : [];
     if (runtime && requestedArea.length) runtime.areaSearchTried = true;
-    if (!continueEmptyLadder && result.error === 'not_found' && requestedArea.length) {
+    if (!oobRejectLadder && !continueEmptyLadder && result.error === 'not_found' && requestedArea.length) {
       const island = searchApartments({
         ...searchArgs,
         area: [],
@@ -854,7 +996,7 @@ export async function executeTool(state, name, args, runtime) {
           'Tell the client clearly that the named district has no free options, then offer these options from other districts.',
           'Each option MUST include unit number + link + availableFrom + price + short description. Say how any over-budget alternative differs.',
           isWholeApartmentIntent(state)
-            ? 'Keep apartment types only — do not offer Single/Ensuite/sharing.'
+            ? 'List rooms only if they are already in this search result as in-budget alternatives.'
             : '',
         ].filter(Boolean).join(' ');
         result = island;
@@ -867,7 +1009,7 @@ export async function executeTool(state, name, args, runtime) {
       moveIn || state.routingMoveInDate || state.savedMoveInDate,
       state.extras?.postponedFromDate,
     );
-    if (!continueEmptyLadder && result.error === 'not_found' && !postponedSearch) {
+    if (!oobRejectLadder && !continueEmptyLadder && result.error === 'not_found' && !postponedSearch) {
       const apartmentOnly = isWholeApartmentIntent(state);
       const namedAreaMissed = requestedArea.length > 0;
       const probe = refreshEmptySearchProbe(state, catalog, {
@@ -896,6 +1038,7 @@ export async function executeTool(state, name, args, runtime) {
             apartmentOnly,
             wantedMoveIn,
             originalPeriod: state.period,
+            budget: state.budget,
           });
           result = offered;
           state.extras.emptySearchOffered = probe;
@@ -941,6 +1084,7 @@ export async function executeTool(state, name, args, runtime) {
             apartmentOnly: isWholeApartmentIntent(state),
             wantedMoveIn: searchMoveInDate(state) || moveIn || state.routingMoveInDate,
             originalPeriod: state.period,
+            budget: state.budget,
           });
           state.extras.emptySearchOffered = offer;
           state.extras.emptySearchProbe = offer;
@@ -956,7 +1100,15 @@ export async function executeTool(state, name, args, runtime) {
       state.extras.awaitingOfferFeedback = false;
       state.extras.lastOfferRejected = false;
       if (result.dateFlexPlusMonth) state.extras.flexApplied = true;
-      if (Number(state.period) > 0) state.extras.oobStayConsidered = true;
+      if (!(state.area || []).length || result.areaRelaxed) state.extras.oobAreaDropped = true;
+      const shownApartmentTypes = result.apartments
+        .map((row) => roomsFromCatalogType(row.apartment?.type))
+        .filter((code) => code === 0 || code === 1 || code === 2 || code === 3);
+      if (shownApartmentTypes.length) {
+        const floor = Math.min(...shownApartmentTypes);
+        const prevFloor = Number(state.extras.oobTypeFloor);
+        state.extras.oobTypeFloor = Number.isFinite(prevFloor) ? Math.min(prevFloor, floor) : floor;
+      }
       runtime.lastSearchCount = result.apartments.length;
       runtime.searchedThisTurn = true;
       runtime.lastSearchApartments = result.apartments;
@@ -967,6 +1119,24 @@ export async function executeTool(state, name, args, runtime) {
       result.count = n;
       const hasAlt = result.apartments.some((row) => row.apartment?.comment);
       if (hasAlt) state.extras.oobBudgetFlexSearched = true;
+      if (result.apartments.some((row) => {
+        const code = roomsFromCatalogType(row.apartment?.type);
+        return code === 10 || code === 11;
+      })) {
+        state.extras.oobRoomsOffered = true;
+      }
+      const mixedRangeOffer = result.apartments.some((row) => {
+        const price = Number(row.apartment?.priceForPeriod ?? row.apartment?.price);
+        const code = roomsFromCatalogType(row.apartment?.type);
+        return Number(state.budget) > 0
+          && Number.isFinite(price)
+          && price <= Number(state.budget)
+          && code != null
+          && !(state.types || []).map(Number).includes(code);
+      }) && result.apartments.some((row) => {
+        const price = Number(row.apartment?.priceForPeriod ?? row.apartment?.price);
+        return Number(state.budget) > 0 && Number.isFinite(price) && price > Number(state.budget);
+      });
       result.agentInstruction = [
         `N=${n} option(s). make_answer MUST list every returned option and include each unit number, link, price and short description.`,
         n === 1 ? 'Do not say several/a few options — there is exactly one.' : '',
@@ -974,12 +1144,16 @@ export async function executeTool(state, name, args, runtime) {
         hasAlt
           ? 'Say how each alternative differs (price above budget, stay, date, type, or other district).'
           : '',
-        result.apartments.every((row) => {
+        mixedRangeOffer
+          ? 'Nothing of the requested type fits the budget. Say that, then list the more expensive options of the requested type and the in-budget options of another type. Include every link. Do not ask permission before listing.'
+          : '',
+        !mixedRangeOffer
+        && result.apartments.every((row) => {
           const price = Number(row.apartment?.priceForPeriod ?? row.apartment?.price);
           return Number(state.budget) > 0 && Number.isFinite(price) && price > Number(state.budget);
         })
         && !['period', 'move_in', 'type'].includes(String(state.extras?.emptySearchOffered?.kind || ''))
-          ? 'Open make_answer with: I can offer options slightly above your budget. Then list every option with unit number, link, price and short description, and ask how the option looks. Show the options first.'
+          ? `Open make_answer with: ${overBudgetOfferCaption(state, n, runtime).split(/(?<=[.!?。])\s/)[0]} Then list every option with unit number, link, price and short description, and ask how the option looks. Show the options first.`
           : '',
       ].filter(Boolean).join(' ');
       if (state.extras.emptySearchOffered?.kind) {
@@ -993,15 +1167,12 @@ export async function executeTool(state, name, args, runtime) {
       } else {
         state.extras.emptySearchOfferedLinks = [];
       }
-      const sharingMulti = (state.activeScenario === 'sharing' || state.category === 'sharing')
-        && state.residents
-        && state.residents !== 'alone';
-      if (sharingMulti) {
+      const occupancyOffer = occupancyGuestCount(state) != null && occupancyGuestCount(state) >= 2;
+      if (occupancyOffer) {
         result.agentInstruction = [
           result.agentInstruction,
-          'Client wants a room but is not living alone. Show these catalog options (search ignores resident count).',
-          'Then tell them unique conditions (number of residents, private bathroom, etc.) will be confirmed by a specialist.',
-          'Immediately after that message: skill:client_notices#handoff + leave_chat / terminal A.',
+          'Show these catalog options. Then tell the client a manager will confirm whether the chosen options are available for this number of people, and ask which option they want.',
+          'Do not leave_chat until the client asks for a viewing, booking, or a human.',
         ].filter(Boolean).join(' ');
         state.extras.sharingMultiResidentHandoff = true;
       }
@@ -1039,7 +1210,9 @@ export async function executeTool(state, name, args, runtime) {
         }
       }
       const moveInDate = state.routingMoveInDate || state.savedMoveInDate;
-      if (isPostponedMoveIn(moveInDate, state.extras?.postponedFromDate)) {
+      if (oobRejectLadder) {
+        if (runtime) runtime.emptySearchLadderDone = true;
+      } else if (isPostponedMoveIn(moveInDate, state.extras?.postponedFromDate)) {
         state.extras.emptySearchProbe = null;
         state.extras.emptySearchMisses = 0;
         if (runtime) runtime.emptySearchLadderDone = true;
@@ -1070,7 +1243,7 @@ export async function executeTool(state, name, args, runtime) {
           result.agentInstruction = [
             missLead,
             'Call search_apartments again. Runtime will change the next catalog filter (district, stay, or type). Do not make_answer yet.',
-            apartmentOnly ? 'Client wants a whole apartment — do NOT suggest room/sharing.' : '',
+            apartmentOnly ? 'Client asked for a whole apartment. List rooms only if the next search already returns in-budget rooms.' : '',
           ].filter(Boolean).join(' ');
         } else {
           if (runtime) runtime.emptySearchLadderDone = true;
@@ -1128,13 +1301,24 @@ export async function executeTool(state, name, args, runtime) {
           'Ask the exact move-in day before get_min_price. Do not quote a catalog floor from units that are not free on the client date.',
       };
     }
+    if (!(Number(period) > 0) && !state.extras?.qualifyFlexOffer) {
+      return {
+        ok: false,
+        error: 'period_required',
+        agentInstruction:
+          'Ask how long they plan to stay before get_min_price. Do not quote a catalog floor until stay length is known.',
+      };
+    }
+    const guests = occupancyGuestCount(state);
     const result = getMinPrice(
       types,
       portalId,
       period,
       moveIn,
+      guests,
+      state.extras?.currency,
     );
-    const catalogMin = catalogGeneralMinPrice(portalId, period);
+    const catalogMin = catalogGeneralMinPrice(portalId, period, guests, state.extras?.currency);
     if (catalogMin != null) state.extras.catalogMinPrice = catalogMin;
     if (result.min_price != null) {
       state.extras.oobMinQuoted = true;
@@ -1143,7 +1327,7 @@ export async function executeTool(state, name, args, runtime) {
       if (Number.isFinite(budget) && budget > 0 && result.min_price > budget) {
         result.budget_gap = Math.round(result.min_price - budget);
         result.agentInstruction =
-          `Catalog minimum is ${result.min_price}. Client budget ${budget} — need +${result.budget_gap}. Search and offer the closest catalog options now. Open with: I can offer options slightly above your budget. List price and short description, then ask how the option looks. Do not ask them to raise the budget before they see options.`;
+          `Catalog minimum is ${result.min_price}. Client budget ${budget} — need +${result.budget_gap}. Search and offer the closest catalog options now. Open with: ${overBudgetOfferCaption(state, 2, { lastSearchApartments: [{ apartment: { price: result.min_price } }] }).split(/(?<=[.!?。])\s/)[0]} List price and short description, then ask how the option looks. Do not ask them to raise the budget before they see options.`;
       }
     }
     return result;
@@ -1259,6 +1443,8 @@ export async function executeTool(state, name, args, runtime) {
       days_to_checkin: state.extras.days_to_checkin,
       move_in_date: searchMoveInDate(state) || state.savedMoveInDate || state.routingMoveInDate,
       maxDays: classifyMaxDays(state.extras?.postponedFromDate),
+      guests: occupancyGuestCount(state) ?? undefined,
+      occupancyCurrency: String(state.extras?.currency || ''),
     }, loadOfferApartments(portalId));
     if (
       state.category
@@ -1288,14 +1474,10 @@ export async function executeTool(state, name, args, runtime) {
     /** @type {string[]} */
     const overrides = [];
     const lastUser = lastUserUtterance(state);
-    const jobOrVacancyIntent = looksLikeNonTarget(lastUser)
-      || looksLikeNonTarget(String(a.reason || ''))
-      || /(?:searching|looking)\s+for\s+a\s+job|job\s+search|vacanc|hiring|open\s+vacation/i.test(
-        String(a.reason || ''),
-      );
-    if (jobOrVacancyIntent && category !== 'non_target') {
+    const leadIntent = String(state.extras?.leadIntent || '');
+    if ((leadIntent === 'recruiting' || leadIntent === 'non_target') && category !== 'non_target') {
       category = 'non_target';
-      overrides.push('forced non_target (job/vacancy intent)');
+      overrides.push('forced non_target (lead intent)');
     }
     if (
       category === 'short_term'
@@ -1379,6 +1561,8 @@ export async function executeTool(state, name, args, runtime) {
         move_in_date: searchMoveInDate(state) || state.routingMoveInDate || state.savedMoveInDate,
         exclude_ids: state.excludeIds,
         maxDays: classifyMaxDays(state.extras?.postponedFromDate),
+        guests: occupancyGuestCount(state) ?? undefined,
+        occupancyCurrency: String(state.extras?.currency || ''),
       }, loadOfferApartments(portalId));
       if (classified.category === 'out_of_budget') {
         category = 'out_of_budget';
@@ -1666,7 +1850,7 @@ export async function executeTool(state, name, args, runtime) {
     if (oobGate) return { ...oobGate };
     const sharingGate = sharingLeaveGate(state, a.reason);
     if (sharingGate) return { ...sharingGate };
-    const byeGate = nonTargetGoodbyeGate(state, runtime);
+    const byeGate = await nonTargetGoodbyeGate(state, runtime);
     if (byeGate) return { ...byeGate };
     const oobDone =
       (state.activeScenario === 'out_of_budget' || state.category === 'out_of_budget')
@@ -1718,14 +1902,17 @@ export async function executeTool(state, name, args, runtime) {
 
   if (name === 'make_answer') {
     const text = String(a.text || '').trim();
-    if (text && HANDOFF_NOTICE_RE.test(text)) {
-      const gated = assertHandoffAllowed(state, null, runtime);
+    if (text) await classifyBotReplyForText(state, text);
+    const occupancyConfirmOnly = Boolean(state.extras?.sharingMultiResidentHandoff)
+      && !classifiedBotReplyActs(state, text).handoff;
+    if (text && classifiedBotReplyActs(state, text).handoff && !occupancyConfirmOnly) {
+      const gated = await assertHandoffAllowed(state, null, runtime, text);
       if (gated) return { ...gated };
     }
-    let guarded = guardMakeAnswer(state, text, runtime);
+    let guarded = await guardMakeAnswer(state, text, runtime);
     if (!guarded.ok && guarded.error === 'links_required') {
       const patched = appendMissingSearchLinks(text, runtime);
-      guarded = guardMakeAnswer(state, patched, runtime);
+      guarded = await guardMakeAnswer(state, patched, runtime);
     }
     if (!guarded.ok) return { ...guarded };
     // One client bubble per turn — last make_answer wins (stops duplicate spam).
@@ -1735,14 +1922,14 @@ export async function executeTool(state, name, args, runtime) {
       if (
         state.activeScenario === 'short_term'
         || state.category === 'short_term'
-        || looksLikeShortTermNotice(guarded.text)
+        || classifiedBotReplyActs(state, guarded.text).shortTermNotice
       ) {
         state.extras.shortTermNoticeSent = true;
       }
       if (
         state.activeScenario === 'postponed'
         || state.category === 'postponed'
-        || looksLikePostponedNotice(guarded.text)
+        || classifiedBotReplyActs(state, guarded.text).postponedNotice
       ) {
         state.extras.postponedNoticeSent = true;
       }
@@ -1751,7 +1938,7 @@ export async function executeTool(state, name, args, runtime) {
   }
 
   if (name === 'redirect_to_operator') {
-    const gated = assertHandoffAllowed(state, a.reason, runtime);
+    const gated = await assertHandoffAllowed(state, a.reason, runtime);
     if (gated) return { ...gated };
     runtime.pendingHandoff = {
       mode: 'B',

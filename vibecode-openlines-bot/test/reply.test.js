@@ -7,6 +7,7 @@ import {
   isIgnoreMessage,
   authorFlagsConclusive,
   isStaffOlUser,
+  messageFileIds,
   messageHasFileOrVideo,
   parseIgnoreMessages,
   parseModelReply,
@@ -15,9 +16,9 @@ import {
   staffPickedOpenlineSession,
   stripIgnoreMessages,
   userHasAuthorFlags,
-  wantsBookingHandoff,
-  wantsOperator,
 } from '../lib/reply.js';
+import { applyClientIntent, clientIntentFlag, normalizeClientIntent } from '../lib/clientIntent.js';
+import { createDialogState } from '../lib/state.js';
 
 test('routes customer message and skips system/own', () => {
   assert.equal(
@@ -178,37 +179,22 @@ test('staff open-line author is an intranet employee, not the connector client',
   );
 });
 
-test('operator request detection', () => {
-  assert.equal(wantsOperator('/operator'), true);
-  assert.equal(wantsOperator('нужен оператор'), true);
-  assert.equal(wantsOperator('call a human please'), true);
-  assert.equal(wantsOperator('скоро направите?'), true);
-  assert.equal(wantsOperator('how much is rent'), false);
-  assert.equal(wantsOperator('I want an operator'), true);
-  assert.equal(wantsOperator('operator?'), true);
-  assert.equal(
-    wantsOperator('Hello, I am Colife Hong Kong manager. Please confirm unit 72.1 request.'),
-    false,
-  );
-  assert.equal(
-    wantsOperator(
-      'Hello, I am Colife Hong Kong manager. Please confirm unit 72.1 request. нужен оператор',
-    ),
-    true,
-  );
-});
-
-test('booking handoff detection', () => {
-  assert.equal(wantsBookingHandoff('хочу забронировать'), true);
-  assert.equal(wantsBookingHandoff('записываюсь на просмотр'), true);
-  assert.equal(wantsBookingHandoff('берём'), true);
-  assert.equal(wantsBookingHandoff('ready to book'), true);
-  assert.equal(wantsBookingHandoff('2 is good, can i book it ?'), true);
-  assert.equal(wantsBookingHandoff('can I book this room'), true);
-  assert.equal(wantsBookingHandoff('Can we visit the one in Mong Kok?'), true);
-  assert.equal(wantsBookingHandoff('Can schedule a visit for these rooms ?'), true);
-  assert.equal(wantsBookingHandoff('how much is rent'), false);
-  assert.equal(wantsBookingHandoff('2 is good'), false);
+test('operator and booking intents keep only classified flags', () => {
+  const normalized = normalizeClientIntent({
+    wants_operator: true,
+    wants_booking: false,
+    offer_reject: true,
+    language_switch: 'fr',
+    kb_question: 'weather',
+  });
+  assert.equal(normalized.wantsOperator, true);
+  assert.equal(normalized.offerReject, false);
+  assert.equal(normalized.languageSwitch, null);
+  assert.equal(normalized.kbQuestion, null);
+  const state = createDialogState();
+  applyClientIntent(state, { wants_booking: true });
+  assert.equal(clientIntentFlag(state, 'wantsBooking'), true);
+  assert.equal(clientIntentFlag(state, 'wantsOperator'), false);
 });
 
 test('strips handbook ignore-message connector stubs', () => {
@@ -242,6 +228,7 @@ test('file or video in the event is detected from FILE_ID and fileId', () => {
   assert.equal(messageHasFileOrVideo({ params: { FILE_ID: ['156177'] } }), true);
   assert.equal(messageHasFileOrVideo({ params: { fileId: [156177] } }), true);
   assert.equal(messageHasFileOrVideo({ params: { fileId: '156177' } }), true);
+  assert.deepEqual(messageFileIds({ params: { fileId: [156973] } }), ['156973']);
   assert.equal(messageHasFileOrVideo({ params: [] }), false);
   assert.equal(messageHasFileOrVideo({ params: { connectorMid: 'ig-1' } }), false);
   assert.equal(messageHasFileOrVideo({ text: 'I sent a photo of the room' }), false);
