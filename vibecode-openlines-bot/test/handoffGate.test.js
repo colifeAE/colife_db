@@ -98,6 +98,16 @@ test('gate asks offer feedback on bare reject before next search', () => {
   assert.equal(handoffSearchGate(state)?.error, 'offer_feedback_required');
 });
 
+test('gate allows leave when the client ends the conversation', () => {
+  const state = createDialogState();
+  state.searchAttempts = 1;
+  state.shownLinks = ['https://colife.ae/catalog/tproduct/1'];
+  state.activeScenario = 'out_of_budget';
+  state.category = 'out_of_budget';
+  applyClientIntent(state, { wants_end: true, offer_reject: true });
+  assert.equal(handoffSearchGate(state), null);
+});
+
 test('gate requires next search after reject feedback', () => {
   const state = createDialogState();
   state.searchAttempts = 1;
@@ -129,6 +139,50 @@ test('gate allows leave after flex retry still empty', () => {
   state.transcript = ['User: нет'];
   applyClientIntent(state, clientIntentTestStandIn('нет'));
   assert.equal(handoffSearchGate(state), null);
+});
+
+test('search_apartments after shown options waits for feedback unless the client asks for more', async () => {
+  setApartmentsCache(sample, 1);
+  const state = createDialogState();
+  state.extras.portalId = 1;
+  state.budget = 7000;
+  state.period = 1;
+  state.types = [0];
+  state.apartmentType = 'studio';
+  state.routingMoveInDate = '28-12-2026';
+  state.savedMoveInDate = '28-12-2026';
+  state.shownLinks = ['https://colife.ae/catalog/tproduct/1'];
+  const runtime = { pendingAnswers: [], pendingHandoff: null };
+  const blocked = await executeTool(
+    state,
+    'search_apartments',
+    { types: [0], price: 7000, period: 1 },
+    runtime,
+  );
+  assert.equal(blocked.error, 'offer_answer_required');
+  state.transcript = ['User: Can you send me more options'];
+  applyClientIntent(state, clientIntentTestStandIn('Can you send me more options'));
+  const more = await executeTool(
+    state,
+    'search_apartments',
+    { types: [0], price: 7000, period: 1 },
+    runtime,
+  );
+  assert.notEqual(more.error, 'offer_answer_required');
+  state.extras.lastClientText = '$8000 per month?';
+  state.extras.clientAskedMoreOptions = false;
+  state.extras.lastSearchNotFound = false;
+  applyClientIntent(state, { more_options: false, offer_reject: false });
+  const asked = await executeTool(
+    state,
+    'search_apartments',
+    { types: [0], price: 7000, period: 1 },
+    runtime,
+  );
+  assert.equal(asked.error, 'offer_answer_required');
+  state.extras.shownCatalogPriceAskedThisTurn = true;
+  const minPrice = await executeTool(state, 'get_min_price', { types: [0], period: 1 }, runtime);
+  assert.equal(minPrice.error, 'offer_answer_required');
 });
 
 test('search_apartments requires stay length before first offer', async () => {
@@ -212,6 +266,7 @@ test('not_found for move-in auto-searches +1 month and offers close dates', asyn
   state.routingMoveInDate = moveInDd;
   state.excludeIds = [1];
   state.shownLinks = ['https://colife.hk/tproduct/1'];
+  state.extras.lastSearchNotFound = true;
   const runtime = { pendingAnswers: [], pendingHandoff: null };
   const hit = await executeTool(
     state,
@@ -356,6 +411,7 @@ test('search_apartments keeps shown units excluded even if model clears exclude_
   state.types = [0];
   state.excludeIds = [1];
   state.shownLinks = ['https://colife.ae/catalog/tproduct/1'];
+  state.extras.offerFeedbackDone = true;
   const runtime = { pendingAnswers: [], pendingHandoff: null };
   const hit = await executeTool(
     state,
@@ -363,6 +419,7 @@ test('search_apartments keeps shown units excluded even if model clears exclude_
     { area: ['JVC'], types: [0], price: 7000, period: 1, exclude_ids: [] },
     runtime,
   );
+  assert.notEqual(hit.error, 'offer_answer_required');
   assert.ok((hit.apartments || []).every((row) => Number(row.apartment?.apartmentId) !== 1));
   assert.ok((state.shownLinks || []).includes('https://colife.ae/catalog/tproduct/1'));
 });
@@ -692,6 +749,7 @@ test('model exclude_ids of unshown hits do not hide the next batch', async () =>
   state.types = [0];
   state.routingMoveInDate = '28-12-2026';
   state.shownLinks = ['https://colife.ae/catalog/tproduct/1'];
+  state.extras.offerFeedbackDone = true;
   const runtime = { pendingAnswers: [], pendingHandoff: null };
   const hit = await executeTool(
     state,
@@ -828,6 +886,7 @@ test('named Central miss offers remaining rooms from other districts', async () 
   state.area = ['Central'];
   state.extras.lastQualifyAreaNamed = true;
   state.shownLinks = ['https://colife.hk/tproduct/2'];
+  state.extras.offerFeedbackDone = true;
   state.transcript = ['User: Any options near central ?'];
   const runtime = { pendingAnswers: [], pendingHandoff: null };
   const hit = await executeTool(

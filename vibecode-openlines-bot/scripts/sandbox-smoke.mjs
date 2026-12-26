@@ -7,6 +7,8 @@ const TOKEN = process.env.SANDBOX_TOKEN || process.env.OL_BOT_SANDBOX_TOKEN || '
 const PORT = Number(new URL(BASE).port || 3010);
 const HOST = new URL(BASE).hostname;
 const ONLY = String(process.env.SMOKE_BOT || '').trim();
+const TEST_LISTING_UIDS = ['518952402443', '791862827053', '840803611863', '653301849363'];
+const CONTINUE_KNOWN_RE = /Continuing with the details we already have|Продолжаю подбор по уже известным параметрам|繼續用已知資料/i;
 
 /**
  * @param {string} path
@@ -85,7 +87,16 @@ async function turn(bot, sessionId, text) {
     tools,
     errors,
     raw: result,
+    meta: result.meta || {},
   };
+}
+
+/**
+ * @param {string} reply
+ * @returns {boolean}
+ */
+function hasTestListingUid(reply) {
+  return TEST_LISTING_UIDS.some((uid) => String(reply || '').includes(uid));
 }
 
 /**
@@ -129,6 +140,8 @@ async function runHk() {
     ok = check('no ai_error botId', !r.errors.some((e) => /botId/i.test(String(e))), r.errors.join('; ')) && ok;
     ok = check('has reply', Boolean(r.reply.trim())) && ok;
     ok = check('no instant handoff', !r.handedOff, `handedOff=${r.handedOff}`) && ok;
+    ok = check('no continue_known leak', !CONTINUE_KNOWN_RE.test(r.reply), r.reply.slice(0, 80)) && ok;
+    ok = check('full meta slots_end', Boolean(r.meta?.slots_end), JSON.stringify(r.meta?.slots_end || null)) && ok;
     results.push({ name: 'hk_first_turn', ok });
   }
 
@@ -152,6 +165,8 @@ async function runHk() {
     ok = check('no premature handoff after period', !afterPeriod.handedOff, `handedOff=${afterPeriod.handedOff}`) && ok;
     ok = check('follow-up price turn still answers', Boolean(r.reply.trim()) && !r.handedOff, `reply=${r.reply.slice(0, 80)} handedOff=${r.handedOff}`) && ok;
     ok = check('no empty_reply_handoff', !/could not answer right now/i.test(`${afterPeriod.reply}\n${r.reply}`)) && ok;
+    ok = check('no continue_known leak', !CONTINUE_KNOWN_RE.test(`${afterPeriod.reply}\n${r.reply}`)) && ok;
+    ok = check('no already booked without catalog miss wording', !/already booked/i.test(`${afterPeriod.reply}\n${r.reply}`)) && ok;
     ok = check('no botId error', !r.errors.some((e) => /botId/i.test(String(e)))) && ok;
     results.push({ name: 'hk_unit_42_2_price', ok });
   }
@@ -171,6 +186,8 @@ async function runHk() {
     let ok = true;
     ok = check('scenario sharing', r.scenario === 'sharing' || r.category === 'sharing', `scenario=${r.scenario} category=${r.category}`) && ok;
     ok = check('search called or links shown', r.tools.includes('search_apartments') || /colife\.hk|http/i.test(r.reply), r.tools.join(',')) && ok;
+    ok = check('no test listing uid', !hasTestListingUid(r.reply), r.reply.slice(0, 80)) && ok;
+    ok = check('no continue_known leak', !CONTINUE_KNOWN_RE.test(r.reply)) && ok;
     ok = check('no sharing_no_catalog in analysis', !JSON.stringify(r.raw).includes('sharing_no_catalog')) && ok;
     results.push({ name: 'hk_single_room_search', ok });
   }
@@ -233,8 +250,11 @@ async function runHk() {
     console.log(`  t2(${r.sec}s): ${r.reply.slice(0, 260).replace(/\n/g, ' | ')}`);
     console.log(`  tools: ${r.tools.join(', ') || '—'} scenario=${r.scenario}`);
     ok = check('search called after type', r.tools.includes('search_apartments') || /colife\.hk|http/i.test(r.reply), r.tools.join(',')) && ok;
+    ok = check('period saved before catalog', Number(r.meta?.filters?.period || r.meta?.slots_end?.periodValue) > 0, JSON.stringify(r.meta?.filters || {})) && ok;
+    ok = check('no test listing uid', !hasTestListingUid(r.reply), r.reply.slice(0, 80)) && ok;
     ok = check('does not ask area as required', !(/which area|в каком районе/i.test(r.reply) && !r.tools.includes('search_apartments'))) && ok;
     ok = check('has reply', Boolean(r.reply.trim())) && ok;
+    ok = check('no continue_known leak', !CONTINUE_KNOWN_RE.test(r.reply)) && ok;
     results.push({ name: 'hk_search_without_area', ok });
   }
 
@@ -284,7 +304,57 @@ async function runHk() {
       `reask=${meta.reask_key} move_in=${slots.move_in}`,
     ) && ok;
     ok = check('meta exposes tools_called or tools', Array.isArray(meta.tools_called) || Array.isArray(meta.tools)) && ok;
+    ok = check('meta exposes slots_end', Boolean(meta.slots_end), JSON.stringify(meta.slots_end || null)) && ok;
+    ok = check('no continue_known leak', !CONTINUE_KNOWN_RE.test(r.reply)) && ok;
     results.push({ name: 'hk_noisy_speech_slots', ok });
+  }
+
+  {
+    const sessionId = sid('hk10');
+    await reset(BOT, sessionId);
+    console.log('\n== HK 10) Date + budget without stay asks period, no catalog ==');
+    const r = await turn(
+      BOT,
+      sessionId,
+      'Looking for a studio in Hong Kong, budget 15000 HKD, check-in 28 December 2026',
+    );
+    console.log(`  reply(${r.sec}s): ${r.reply.slice(0, 260).replace(/\n/g, ' | ')}`);
+    console.log(`  tools: ${r.tools.join(', ') || '—'} scenario=${r.scenario}`);
+    const slots = r.meta?.slots_end || r.meta?.slots_after_hydrate || {};
+    const filters = r.meta?.filters || {};
+    let ok = true;
+    ok = check('has reply', Boolean(r.reply.trim())) && ok;
+    ok = check('no catalog before period', !/colife\.hk\/.*tproduct|\/tproduct\//i.test(r.reply), r.reply.slice(0, 120)) && ok;
+    ok = check('does not call search without period', !r.tools.includes('search_apartments') && !r.tools.includes('get_min_price'), r.tools.join(',')) && ok;
+    ok = check('asks stay length', /how long|how many months|stay|period|срок|幾耐|多久/i.test(r.reply), r.reply.slice(0, 140)) && ok;
+    ok = check('period still empty', !(Number(filters.period) > 0) && !slots.period, JSON.stringify({ slots, period: filters.period })) && ok;
+    ok = check('no continue_known leak', !CONTINUE_KNOWN_RE.test(r.reply)) && ok;
+    results.push({ name: 'hk_period_before_catalog', ok });
+  }
+
+  {
+    const sessionId = sid('hk11');
+    await reset(BOT, sessionId);
+    console.log('\n== HK 11) long-term becomes 12 months ==');
+    const r = await turn(
+      BOT,
+      sessionId,
+      'I need a studio in Hong Kong, long-term, budget 15000 HKD, start from 28 December 2026',
+    );
+    console.log(`  reply(${r.sec}s): ${r.reply.slice(0, 260).replace(/\n/g, ' | ')}`);
+    console.log(`  tools: ${r.tools.join(', ') || '—'} scenario=${r.scenario}`);
+    const slots = r.meta?.slots_end || r.meta?.slots_after_hydrate || {};
+    const filters = r.meta?.filters || {};
+    let ok = true;
+    ok = check('has reply', Boolean(r.reply.trim())) && ok;
+    ok = check(
+      'long-term saved as 12',
+      Number(filters.period) === 12 || Number(slots.periodValue) === 12,
+      JSON.stringify({ slots, period: filters.period }),
+    ) && ok;
+    ok = check('no test listing uid', !hasTestListingUid(r.reply), r.reply.slice(0, 80)) && ok;
+    ok = check('no continue_known leak', !CONTINUE_KNOWN_RE.test(r.reply)) && ok;
+    results.push({ name: 'hk_long_term_period', ok });
   }
 
   return results;

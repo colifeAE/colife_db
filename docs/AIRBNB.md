@@ -24,6 +24,8 @@ Schedule airbnb:collect (каждые 5 минут)
 
 Дедуп: `Message-ID` письма и ключ треда (`thread:{id}` или `reservation:{code}`). Старые письма до `AIRBNB_SINCE` не импортируются.
 
+После успешного live-сбора в `airbnb_collect_state` пишутся `last_collected_on`, `uidvalidity` и `last_uid`. Следующий запуск читает только UID больше `last_uid`. Диапазон `UID n:*` на IMAP может вернуть последнее письмо, даже если его UID меньше `n`, поэтому такие UID отбрасываются до скачивания тела. Дата нужна для первого прохода, `--since=` и случая смены `UIDVALIDITY`: IMAP `SINCE` берёт UTC-дату начала окна, затем фильтр по реальной дате письма. Тело читается через `BODY.PEEK[]`, флаг Seen не ставится. Битые письма без `Message-ID` или обязательных полей пишутся в `AIRBNB_SKIP_INVALID`, курсор после успешного прохода всё равно двигается. Ошибки Bitrix курсор не двигают. `--dry-run` курсор не двигает.
+
 Заявка на бронь (`BOOKING_RTB_TO_HOST`) не содержит thread id. Если на том же `listing_id` и имени гостя уже есть ровно одна сделка inquiry/переписки, заявка пишется в неё и ключ `reservation:{code}` запоминается. Обратно: сообщение с thread id садится на единственную reservation-сделку того же объекта и гостя. Если кандидатов несколько, новая сделка не угадывается.
 
 Телефона и email гостя в письмах нет.
@@ -56,9 +58,10 @@ php artisan airbnb:collect --since=2026-12-24
 | `app/Console/Commands/AirbnbCollectCmd.php` | `airbnb:collect` |
 | `config/airbnb.php` | IMAP, источник, воронка |
 | `airbnb_threads` / `airbnb_messages` | Дедуп |
+| `airbnb_collect_state` | Дата и IMAP UID последнего успешного сбора |
 
 ## Логи
 
 Канал `airbnb` → `storage/logs/airbnb.log`.
 
-Маркеры: `AIRBNB_COLLECT_OK`, `AIRBNB_DEAL_CREATED`, `AIRBNB_COMMENT_ADDED`, `AIRBNB_SKIP_TEMPLATE`, `AIRBNB_SKIP_DUP_MESSAGE`.
+Маркеры: `AIRBNB_COLLECT_OK` (`since`, `last_uid`), `AIRBNB_DEAL_CREATED`, `AIRBNB_COMMENT_ADDED`, `AIRBNB_SKIP_TEMPLATE`, `AIRBNB_SKIP_DUP_MESSAGE`, `AIRBNB_SKIP_INVALID`.

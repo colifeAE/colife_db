@@ -330,6 +330,7 @@ const quota = computed(() => props.quotaReport?.quota || null);
                             <th class="px-3 py-2.5">Esc %</th>
                             <th class="px-3 py-2.5">Unknown</th>
                             <th class="px-3 py-2.5">User req</th>
+                            <th class="px-3 py-2.5">Staff</th>
                             <th class="px-3 py-2.5">Rule</th>
                             <th class="px-3 py-2.5">{{ t('colCredits') }}</th>
                             <th class="px-3 py-2.5">{{ t('colCostWeek') }}</th>
@@ -349,6 +350,7 @@ const quota = computed(() => props.quotaReport?.quota || null);
                             <td class="px-3 py-2.5 text-ink">{{ row.escalated_pct }}%</td>
                             <td class="px-3 py-2.5 text-ink">{{ row.escalate_unknown }}</td>
                             <td class="px-3 py-2.5 text-ink">{{ row.escalate_user_requested }}</td>
+                            <td class="px-3 py-2.5 text-ink">{{ row.escalate_staff }}</td>
                             <td class="px-3 py-2.5 text-ink">{{ row.escalate_rule }}</td>
                             <td class="px-3 py-2.5 text-ink whitespace-nowrap">{{ fmtCredits(row.credits) }}</td>
                             <td class="px-3 py-2.5 text-ink whitespace-nowrap">
@@ -356,7 +358,7 @@ const quota = computed(() => props.quotaReport?.quota || null);
                             </td>
                         </tr>
                         <tr v-if="weekly.length === 0">
-                            <td colspan="11" class="px-3 py-10 text-center text-sm text-ink-muted">No weekly data</td>
+                            <td colspan="12" class="px-3 py-10 text-center text-sm text-ink-muted">No weekly data</td>
                         </tr>
                     </tbody>
                 </table>

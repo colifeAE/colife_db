@@ -9,7 +9,6 @@ import {
   buildUnitQuote,
   ensureUnitCatalogLookup,
   executeTool,
-  handoffSearchGate,
   searchFiltersReady,
 } from './tools.js';
 import {
@@ -25,14 +24,14 @@ import {
   looksLikeImageMention,
   looksLikeNonCatalogLinkDump,
   nextMissingQualifyNoticeKey,
-  nextUnrepeatedQualifyNoticeKey,
   unansweredQualifyFlexDue,
   qualifySlotsChanged,
   qualifyRefusalDue,
   overBudgetOfferCaption,
   mixedBudgetOfferCaption,
+  ensureCatalogOfferCaption,
 } from './answerGuard.js';
-import { coerceTypesForApartmentIntent, occupancySearchMinPrice } from './types.js';
+import { coerceTypesForApartmentIntent, occupancySearchMinPrice, roomsFromCatalogType } from './types.js';
 import {
   upsertChat,
   insertMessage,
@@ -67,6 +66,7 @@ import { parseClientNotices, renderClientNotice } from './clientNotices.js';
 import {
   enrichStateForLeave,
   extractUnitNumber,
+  namedUnitFromDialog,
   textHasListingHint,
   hydrateStateFromText,
   applyClientMoveInDate,
@@ -93,8 +93,22 @@ import {
   emptySearchHandoffDue,
   searchQualifyFlexOffers,
   searchMoveInDate,
+  catalogMoveInMissKind,
+  refreshEmptySearchProbe,
+  convertPriceVariants,
+  getPriceToCheck,
+  catalogAvailableFromLabel,
 } from './searchApartment.js';
-import { applyCatalogUnitToState, findByUnitNumber, findCatalogByListedPrice } from './tools.js';
+import {
+  applyCatalogUnitToState,
+  findByUnitNumber,
+  findCatalogByListedPrice,
+  keepBudgetAgainstShownListingPrice,
+  shownCatalogApartments,
+  shownCatalogAmountInText,
+  shownCatalogQuestionBlocksSearch,
+  shownCatalogSavedBudgetInText,
+} from './tools.js';
 import { canReplaceCategory } from './categories.js';
 import { notifyNewLiveChatIfNeeded } from './newChatNotify.js';
 import { applyClientQualifyExtract, extractClientQualify } from './qualifyExtract.js';
@@ -110,6 +124,7 @@ import {
   handoffToOperator,
   listChatUsers,
   sendMessage,
+  transferSessionToUser,
 } from './vibe.js';
 import {
   buildBitrixDealCardPreview,
@@ -190,6 +205,8 @@ async function forceCatalogSearchIfNeeded(attemptMessages, runtime, state, step)
   if (runtime.forcedSearch || runtime.searchedThisTurn) return false;
   if (step >= 8) return false;
   if (state.handedOff || runtime.pendingHandoff) return false;
+  if (!runtimeHasScopeTool(runtime, 'search_apartments')) return false;
+  if (shownCatalogQuestionBlocksSearch(state)) return false;
   const areaFlexible = clientIntentFlag(state, 'areaFlexible') || Boolean(state.extras?.areaFlexible);
   const flexRetryNeeded = Boolean(state.extras?.lastSearchNotFound)
     && Number(state.budget) > 0
@@ -304,6 +321,7 @@ async function forceCatalogSearchIfNeeded(attemptMessages, runtime, state, step)
  */
 async function forceEmptySearchLadderIfNeeded(attemptMessages, runtime, state, step) {
   if (state.handedOff || runtime.pendingHandoff) return false;
+  if (!runtimeHasScopeTool(runtime, 'search_apartments')) return false;
   if (step >= 13) return false;
   if (!state.extras?.lastSearchNotFound) return false;
   if (runtime.emptySearchLadderDone) return false;
@@ -483,17 +501,141 @@ function formatQualifyFlexOptions(rows, currency) {
   return (rows || []).slice(0, 3).map((row, index) => {
     const apt = row?.apartment || {};
     const price = apt.priceForPeriod ?? apt.price;
-    const availableFrom = String(apt.availableFrom || '').trim();
+    const availableFrom = catalogAvailableFromLabel(apt.availableFrom);
     const unit = String(apt.unitNumber || '').trim();
     const bits = [
       unit ? `Unit ${unit}` : '',
       apt.title || apt.area || '',
-      availableFrom ? (/^from\b/i.test(availableFrom) ? availableFrom : `from ${availableFrom}`) : '',
+      availableFrom ? `from ${availableFrom}` : '',
       price != null && price !== '' ? `${price}${currency ? ` ${currency}` : ''}` : '',
     ].filter(Boolean);
     const link = String(apt.link || '').trim();
     return `${index + 1}. ${bits.join(', ')}${link ? `\n[url=${link}]${link}[/url]` : ''}`.trim();
   }).filter(Boolean).join('\n');
+}
+
+/**
+ * Client-facing catalog pack for empty-reply safety.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {Array<{ apartment?: object }>} rows
+ * @param {{ lastSearchApartments?: object[], lastSearchCount?: number }|null|undefined} runtime
+ * @returns {string}
+ */
+function catalogOfferSafetyText(state, rows, runtime) {
+  const options = formatQualifyFlexOptions(rows, String(state.extras?.currency || ''));
+  if (!options) return '';
+  return ensureCatalogOfferCaption(options, state, runtime);
+}
+
+/**
+ * Short recap of already shown catalog prices when the model turn produced no safe text.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {string} lang
+ * @returns {string}
+ */
+function shownCatalogPriceSafetyText(state, lang) {
+  const currency = String(state.extras?.currency || '').trim();
+  const lines = shownCatalogApartments(state).slice(0, 3).map((item) => {
+    const unit = String(item.unitNumber || '').trim();
+    const ladderPrice = Number(state.period) > 0
+      ? getPriceToCheck(convertPriceVariants(item), state.period)
+      : null;
+    const price = ladderPrice ?? item.priceForPeriod ?? item.price;
+    const bits = [
+      unit ? `Unit ${unit}` : String(item.title || '').trim(),
+      price != null && price !== '' ? `${price}${currency ? ` ${currency}` : ''}` : '',
+    ].filter(Boolean);
+    return bits.join(': ');
+  }).filter(Boolean);
+  if (!lines.length) return '';
+  const budget = Number(state.budget);
+  const budgetBit = budget > 0
+    ? (lang === 'ru'
+      ? ` Ваш бюджет ${budget}${currency ? ` ${currency}` : ''}.`
+      : lang === 'yue'
+        ? ` 你嘅預算係 ${budget}${currency ? ` ${currency}` : ''}。`
+        : ` Your budget is ${budget}${currency ? ` ${currency}` : ''}.`)
+    : '';
+  if (lang === 'ru') {
+    return `Уже показанный вариант: ${lines.join('; ')}.${budgetBit} Этот вариант подходит?`;
+  }
+  if (lang === 'yue') {
+    return `已經顯示嘅選擇：${lines.join('； ')}。${budgetBit}呢個選擇得唔得？`;
+  }
+  return `The option already shown is ${lines.join('; ')}.${budgetBit} Does this option work?`;
+}
+
+/**
+ * Clarify already shown catalog options without listing the same links again.
+ *
+ * @param {string} lang
+ * @returns {string}
+ */
+function shownCatalogClarifySafetyText(lang) {
+  if (lang === 'ru') return 'Это текущие показанные варианты. Что уточнить по ним?';
+  if (lang === 'yue') return '呢啲係而家顯示緊嘅選擇。想再問邊樣？';
+  return 'These are the options already shown. What would you like to know about them?';
+}
+
+/**
+ * Sharing facts for already shown room options when the model turn produced no safe text.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {string} lang
+ * @returns {string}
+ */
+function shownCatalogSharingSafetyText(state, lang) {
+  const rows = shownCatalogApartments(state);
+  const rooms = rows.filter((item) => {
+    const code = roomsFromCatalogType(item.type);
+    return code === 10 || code === 11;
+  });
+  if (!rooms.length) return '';
+  const hasEnsuite = rooms.some((item) => roomsFromCatalogType(item.type) === 11);
+  const hasStudio = rows.some((item) => {
+    const code = roomsFromCatalogType(item.type);
+    return code === 0 || code === 1 || code === 2 || code === 3;
+  });
+  if (lang === 'ru') {
+    const roomBit = hasEnsuite
+      ? 'В ensuite своя ванная, общая зона обычно общая.'
+      : 'В single room своя спальня, ванная и гостиная общие.';
+    return hasStudio ? `${roomBit} Студия или квартира — отдельное жильё.` : roomBit;
+  }
+  if (lang === 'yue') {
+    const roomBit = hasEnsuite
+      ? 'Ensuite 有獨立浴室，客廳通常共用。'
+      : 'Single room 有獨立睡房，浴室同客廳係共用。';
+    return hasStudio ? `${roomBit}Studio 或者 apartment 係獨立單位。` : roomBit;
+  }
+  const roomBit = hasEnsuite
+    ? 'The ensuite has a private bathroom; the living area is usually shared.'
+    : 'The single room has a private bedroom; the bathroom and living area are shared.';
+  return hasStudio ? `${roomBit} The studio or apartment is a private unit.` : roomBit;
+}
+
+/**
+ * Short knowledge-base lead for empty-reply safety.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {string} lang
+ * @returns {string}
+ */
+function emptyReplyKbLead(state, lang) {
+  const asked = clientKbQuestion(state);
+  if (asked === 'long_stay') {
+    if (lang === 'ru') return 'Да, срок аренды от 1 до 12 месяцев.';
+    if (lang === 'yue') return '可以，租期一般係 1 至 12 個月。';
+    return 'Yes, stays can be from 1 to 12 months.';
+  }
+  if (asked === 'whatsapp') {
+    if (lang === 'ru') return 'Можно писать сюда в WhatsApp.';
+    if (lang === 'yue') return '可以喺呢度 WhatsApp 聯絡我哋。';
+    return 'You can message us here on WhatsApp.';
+  }
+  return '';
 }
 
 /**
@@ -553,6 +695,163 @@ function pushAnalysis(analysis, type, title, durationSec, content) {
     duration_sec: durationSec,
     content: content == null ? null : content,
   });
+}
+
+/**
+ * Hide catalog search tools until stay length is saved.
+ *
+ * @param {object[]} tools
+ * @param {import('./state.js').DialogState} state
+ * @returns {object[]}
+ */
+function restrictCatalogToolsUntilStay(tools, state) {
+  if (!Array.isArray(tools)) return tools;
+  if (Number(state.period) > 0 || state.extras?.qualifyFlexOffer) return tools;
+  return tools.filter((row) => {
+    const name = row?.function?.name;
+    return name !== 'search_apartments' && name !== 'get_min_price';
+  });
+}
+
+/**
+ * Hide catalog search tools when the client asked about already shown options.
+ *
+ * @param {object[]} tools
+ * @param {import('./state.js').DialogState} state
+ * @returns {object[]}
+ */
+function restrictCatalogToolsOnShownQuestion(tools, state) {
+  if (!Array.isArray(tools)) return tools;
+  if (!shownCatalogQuestionBlocksSearch(state)) return tools;
+  return tools.filter((row) => {
+    const name = row?.function?.name;
+    return name !== 'search_apartments' && name !== 'get_min_price';
+  });
+}
+
+/**
+ * Hide unit lookup until the client named a unit or catalog link.
+ *
+ * @param {object[]} tools
+ * @param {import('./state.js').DialogState} state
+ * @returns {object[]}
+ */
+function restrictUnitLookupTool(tools, state) {
+  if (!Array.isArray(tools)) return tools;
+  if (namedUnitFromDialog(state) || textHasListingHint(state.extras?.lastClientText)) return tools;
+  return tools.filter((row) => row?.function?.name !== 'get_apartment_by_unit_number');
+}
+
+/**
+ * True when the current admin scope still exposes a catalog tool.
+ *
+ * @param {object} runtime
+ * @param {string} name
+ * @returns {boolean}
+ */
+function runtimeHasScopeTool(runtime, name) {
+  return Array.isArray(runtime?.scopeToolNames) && runtime.scopeToolNames.includes(name);
+}
+
+/**
+ * Load admin tools for a scope and apply the same runtime hides as a live turn.
+ *
+ * @param {string} scopeKey
+ * @param {import('./state.js').DialogState} state
+ * @param {import('./templates.js').TemplateLoadOpts} templateOpts
+ * @returns {Promise<object[]>}
+ */
+async function loadRestrictedScopeTools(scopeKey, state, templateOpts) {
+  return restrictUnitLookupTool(
+    restrictCatalogToolsOnShownQuestion(
+      restrictCatalogToolsUntilStay(
+        restrictChatStatusTool(
+          await loadToolSchemas(scopeKey, templateOpts),
+          state,
+        ),
+        state,
+      ),
+      state,
+    ),
+    state,
+  );
+}
+
+/**
+ * Runtime tools that are always available on an LLM turn.
+ *
+ * @param {string} scenarioEnum
+ * @returns {object[]}
+ */
+function injectedRuntimeTools(scenarioEnum) {
+  return [
+    {
+      type: 'function',
+      function: {
+        name: 'activate_scenario',
+        description: 'Switch active scenario body (or main when scenario=main/null)',
+        parameters: {
+          type: 'object',
+          properties: {
+            scenario: {
+              type: 'string',
+              description: scenarioEnum,
+            },
+          },
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'make_answer',
+        description:
+          'Send a compact client-facing message. Only client-visible text. No reasoning, no echo of what the client just said, no urgency/empathy commentary, no filler openers.',
+        parameters: {
+          type: 'object',
+          required: ['text'],
+          properties: {
+            text: {
+              type: 'string',
+              description:
+                'Short client text. During qualification ask remaining missing fields, maximum two questions. After an offer, one closing question. Do not restate date/budget/type the client just gave; do not add comments like urgency judgments.',
+            },
+          },
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'redirect_to_operator',
+        description: 'Silent handoff to operator (terminal B)',
+        parameters: {
+          type: 'object',
+          properties: { reason: { type: 'string' } },
+        },
+      },
+    },
+  ];
+}
+
+/**
+ * Replace the current-turn tool list with the active admin scope.
+ *
+ * @param {object[]} tools
+ * @param {object} runtime
+ * @param {import('./state.js').DialogState} state
+ * @param {boolean} robotTurn
+ * @param {string} scenarioEnum
+ * @param {import('./templates.js').TemplateLoadOpts} templateOpts
+ * @returns {Promise<void>}
+ */
+async function reloadTurnScopeTools(tools, runtime, state, robotTurn, scenarioEnum, templateOpts) {
+  const scopeKey = robotTurn
+    ? 'skill:robot_message'
+    : (state.activeScenario ? `scenario:${state.activeScenario}` : 'main');
+  const scoped = await loadRestrictedScopeTools(scopeKey, state, templateOpts);
+  tools.splice(0, tools.length, ...scoped, ...injectedRuntimeTools(scenarioEnum));
+  runtime.scopeToolNames = scoped.map((row) => row?.function?.name).filter(Boolean);
 }
 
 /**
@@ -745,7 +1044,10 @@ async function markEarlyClientTurn(state, started, reply, tag) {
       bitrix_deal_card: bitrixCard,
       safety_tag: tag,
       asked_fields: await persistedAskedFields(state, text),
+      slots_after_hydrate: state.extras?.slotsAfterHydrate || null,
       slots_end: slotsSnapshot(state),
+      tools: [],
+      tools_called: [],
       filters: qualifyFiltersFromState(state),
     },
     response_sec: elapsed,
@@ -1022,11 +1324,17 @@ export function createBotWorker(config) {
    * @returns {Promise<void>}
    */
   async function persistClientTurn(state, dialogId, chatId, userText, assistantText, tag, started, opts = {}) {
+    const text = String(assistantText || '');
+    if (String(state.extras?.lastTurn?.reply || '') !== text) {
+      await markEarlyClientTurn(state, started, text, tag);
+    }
     if (isSandbox(state, dialogId)) return;
     const m = metricsFor(dialogId, chatId);
     const elapsed = Math.round((Date.now() - started) / 1000);
-    const askedFields = await persistedAskedFields(state, assistantText);
     takeAskedQualifyCredits(state, m);
+    const lastMeta = state.extras?.lastTurn?.meta && typeof state.extras.lastTurn.meta === 'object'
+      ? state.extras.lastTurn.meta
+      : {};
     await persistLiveTurn({
       chatId: m.chatId,
       dialogId: m.dialogId,
@@ -1035,8 +1343,9 @@ export function createBotWorker(config) {
       responseSec: elapsed,
       credits: m.credits,
       meta: {
+        ...lastMeta,
         safety_tag: tag,
-        asked_fields: askedFields,
+        slots_end: lastMeta.slots_end || slotsSnapshot(state),
         filters: qualifyFiltersFromState(state),
       },
       userMeta: turnUserMeta(state),
@@ -1068,7 +1377,208 @@ export function createBotWorker(config) {
   }
 
   /**
-   * Show the next qualify-flex catalog pack or hand off if the pack is empty.
+   * Run a catalog tool from empty-reply safety and keep the turn trace.
+   *
+   * @param {import('./state.js').DialogState} state
+   * @param {object} runtime
+   * @param {string} name
+   * @param {object} args
+   * @returns {Promise<object>}
+   */
+  async function runSafetyTool(state, runtime, name, args) {
+    pushAnalysis(runtime.analysis, 'function_call', 'Function call', 0, { name, args, forced: true });
+    const toolStarted = Date.now();
+    const result = await executeTool(state, name, args, runtime);
+    const summarized = summarizeToolResult(result, state.language);
+    runtime.toolTrace.push({ name, args, result: summarized, forced: true });
+    pushAnalysis(
+      runtime.analysis,
+      'function_call_result',
+      'Function call result',
+      secFromMs(Date.now() - toolStarted),
+      summarized,
+    );
+    return result;
+  }
+
+  /**
+   * Last-resort client reply when the model turn produced no safe text.
+   *
+   * @param {import('./state.js').DialogState} state
+   * @param {string} lang
+   * @param {object} runtime
+   * @returns {Promise<{ notice: string, safetyTag: string, reaskKey: string|null, handoffReason: string|null }>}
+   */
+  async function emptyReplyRecover(state, lang, runtime) {
+    const lead = emptyReplyKbLead(state, lang);
+    const withLead = (text) => [lead, String(text || '').trim()].filter(Boolean).join('\n\n');
+    const shownRows = Array.isArray(runtime.lastSearchApartments) ? runtime.lastSearchApartments : [];
+    if (shownRows.length) {
+      return {
+        notice: withLead(catalogOfferSafetyText(state, shownRows, runtime)),
+        safetyTag: 'catalog_empty_reply_safety',
+        reaskKey: null,
+        handoffReason: null,
+      };
+    }
+    if (state.extras?.lastSearchNotFound) {
+      const safety = await emptySearchSafetyReply(state, lang, clientNotice);
+      return {
+        notice: withLead(safety.notice),
+        safetyTag: safety.safetyTag,
+        reaskKey: null,
+        handoffReason: safety.handoffReason,
+      };
+    }
+    const missingKey = nextMissingQualifyNoticeKey(state);
+    if (missingKey !== 'continue_known') {
+      return {
+        notice: withLead(await clientNotice(missingKey, lang)),
+        safetyTag: 'qualify_empty_reply_safety',
+        reaskKey: missingKey,
+        handoffReason: null,
+      };
+    }
+    if ((state.shownLinks || []).length) {
+      if (
+        state.extras?.shownCatalogPriceAskedThisTurn
+        || shownCatalogSavedBudgetInText(state, state.extras?.lastClientText)
+      ) {
+        const recap = shownCatalogPriceSafetyText(state, lang);
+        if (recap) {
+          return {
+            notice: withLead(recap),
+            safetyTag: 'shown_catalog_price_safety',
+            reaskKey: null,
+            handoffReason: null,
+          };
+        }
+      }
+      if (
+        clientIntentFlag(state, 'offerReject')
+        && !state.extras?.offerFeedbackDone
+      ) {
+        return {
+          notice: withLead(await clientNotice('ask_offer_feedback', lang)),
+          safetyTag: 'shown_links_empty_reply_safety',
+          reaskKey: 'ask_offer_feedback',
+          handoffReason: null,
+        };
+      }
+      const shownRowsForSharing = shownCatalogApartments(state);
+      const shownRoomsOnly = shownRowsForSharing.length > 0
+        && shownRowsForSharing.every((item) => {
+          const code = roomsFromCatalogType(item.type);
+          return code === 10 || code === 11;
+        });
+      if (shownRoomsOnly) {
+        const sharing = shownCatalogSharingSafetyText(state, lang);
+        if (sharing) {
+          return {
+            notice: withLead(sharing),
+            safetyTag: 'shown_catalog_sharing_safety',
+            reaskKey: null,
+            handoffReason: null,
+          };
+        }
+      }
+      if (/^\?+$/.test(String(state.extras?.lastClientText || '').trim())) {
+        const recap = shownCatalogPriceSafetyText(state, lang);
+        if (recap) {
+          return {
+            notice: withLead(recap),
+            safetyTag: 'shown_catalog_price_safety',
+            reaskKey: null,
+            handoffReason: null,
+          };
+        }
+      }
+      const clarify = shownCatalogClarifySafetyText(lang);
+      if (clarify) {
+        return {
+          notice: withLead(clarify),
+          safetyTag: 'shown_catalog_clarify_safety',
+          reaskKey: null,
+          handoffReason: null,
+        };
+      }
+      return {
+        notice: withLead(await clientNotice('ask_offer_feedback', lang)),
+        safetyTag: 'shown_links_empty_reply_safety',
+        reaskKey: 'ask_offer_feedback',
+        handoffReason: null,
+      };
+    }
+    const leaveGate = await assertHandoffAllowed(state, 'empty_reply', runtime);
+    if (leaveGate?.error === 'offer_feedback_required') {
+      return {
+        notice: withLead(await clientNotice('ask_offer_feedback', lang)),
+        safetyTag: 'offer_feedback_empty_reply_safety',
+        reaskKey: 'ask_offer_feedback',
+        handoffReason: null,
+      };
+    }
+    const oob = state.activeScenario === 'out_of_budget' || state.category === 'out_of_budget';
+    if (oob && !state.extras?.oobMinQuoted && runtimeHasScopeTool(runtime, 'get_min_price')) {
+      await runSafetyTool(state, runtime, 'get_min_price', {
+        types: coerceTypesForApartmentIntent(state, state.types),
+        period: state.period,
+      });
+    }
+    if (
+      runtimeHasScopeTool(runtime, 'search_apartments')
+      && (searchFiltersReady(state) || (oob && Number(state.budget) > 0 && Number(state.period) > 0))
+    ) {
+      let result = null;
+      for (let i = 0; i < 8; i += 1) {
+        result = await runSafetyTool(state, runtime, 'search_apartments', {
+          price: state.budget,
+          period: state.period,
+          types: coerceTypesForApartmentIntent(state, state.types),
+          area: state.area,
+          move_in_date: searchMoveInDate(state) || undefined,
+          exclude_ids: state.excludeIds,
+        });
+        const rows = Array.isArray(result?.apartments) ? result.apartments : [];
+        if (rows.length) {
+          return {
+            notice: withLead(catalogOfferSafetyText(state, rows, runtime)),
+            safetyTag: 'catalog_empty_reply_safety',
+            reaskKey: null,
+            handoffReason: null,
+          };
+        }
+        if (result?.error !== 'not_found' || runtime.emptySearchLadderDone) break;
+      }
+      if (state.extras?.lastSearchNotFound || result?.error === 'not_found') {
+        const safety = await emptySearchSafetyReply(state, lang, clientNotice);
+        return {
+          notice: withLead(safety.notice),
+          safetyTag: safety.safetyTag,
+          reaskKey: null,
+          handoffReason: safety.handoffReason,
+        };
+      }
+    }
+    if (leaveGate) {
+      const safety = await emptySearchSafetyReply(state, lang, clientNotice);
+      return {
+        notice: withLead(safety.notice),
+        safetyTag: `empty_reply_blocked:${leaveGate.error}`,
+        reaskKey: null,
+        handoffReason: safety.handoffReason,
+      };
+    }
+    return {
+      notice: withLead(await clientNotice('fallback', lang)),
+      safetyTag: 'empty_reply_handoff',
+      reaskKey: null,
+      handoffReason: 'empty_reply',
+    };
+  }
+
+  /**
+   * Show the next qualify-flex catalog pack, a proven date/filter probe, or the next missing qualify question.
    *
    * @param {import('./state.js').DialogState} state
    * @param {string} dialogId
@@ -1112,6 +1622,47 @@ export function createBotWorker(config) {
       await ensureChatConnected(state, dialogId, text, 'qualify_flex_offer');
       await markEarlyClientTurn(state, started, sent, 'qualify_flex_offer');
       await persistClientTurn(state, dialogId, chatId, text, sent, 'qualify_flex_offer', started);
+      return;
+    }
+    const catalog = loadOfferApartments(portalId);
+    const searchArgs = {
+      area: Array.isArray(state.area) ? state.area : [],
+      types,
+      price: Number(state.budget) > 0 ? Number(state.budget) : 0,
+      period: Number(state.period) > 0 ? Number(state.period) : undefined,
+      move_in_date: searchMoveInDate(state) || undefined,
+    };
+    const dateMissKind = searchArgs.move_in_date
+      ? catalogMoveInMissKind(searchArgs, catalog, searchArgs.move_in_date)
+      : null;
+    const probe = refreshEmptySearchProbe(state, catalog, {
+      searchArgs,
+      dateMissKind,
+      dropArea: false,
+    });
+    if (probe?.kind) {
+      const notice = emptySearchProbeSafetyText(probe, lang, String(state.extras?.currency || ''));
+      await deliver(dialogId, state, { message: notice, keyboard: await operatorKeyboard() });
+      const sent = prepareClientAnswer(notice, lang) || notice;
+      state.transcript.push(`Bot: ${sent}`);
+      state.introduced = true;
+      m.responses.push(Math.round((Date.now() - started) / 1000));
+      await ensureChatConnected(state, dialogId, text, 'qualify_flex_empty_probe');
+      await markEarlyClientTurn(state, started, sent, 'qualify_flex_empty_probe');
+      await persistClientTurn(state, dialogId, chatId, text, sent, 'qualify_flex_empty_probe', started);
+      return;
+    }
+    const missingKey = nextMissingQualifyNoticeKey(state);
+    if (missingKey !== 'continue_known') {
+      const notice = await clientNotice(missingKey, lang);
+      await deliver(dialogId, state, { message: notice, keyboard: await operatorKeyboard() });
+      const sent = prepareClientAnswer(notice, lang) || notice;
+      state.transcript.push(`Bot: ${sent}`);
+      state.introduced = true;
+      m.responses.push(Math.round((Date.now() - started) / 1000));
+      await ensureChatConnected(state, dialogId, text, 'qualify_flex_empty_ask');
+      await markEarlyClientTurn(state, started, sent, 'qualify_flex_empty_ask');
+      await persistClientTurn(state, dialogId, chatId, text, sent, 'qualify_flex_empty_ask', started);
       return;
     }
     const notify = await clientNotice('handoff', lang);
@@ -1222,6 +1773,37 @@ export function createBotWorker(config) {
   async function deliverHandoff(chatId, state) {
     if (isSandbox(state)) return { success: true };
     return handoffToOperator(apiKey, botId, chatId);
+  }
+
+  /**
+   * Give the open-line session to the employee who wrote in the chat.
+   *
+   * @param {string} dialogId
+   * @param {number|string|null} chatId
+   * @param {number|string|null|undefined} authorId
+   * @param {import('./state.js').DialogState} state
+   * @returns {Promise<void>}
+   */
+  async function transferDialogToStaffAuthor(dialogId, chatId, authorId, state) {
+    if (isSandbox(state, dialogId)) return;
+    const userId = Number(authorId);
+    if (chatId == null || !Number.isFinite(userId) || userId <= 0) {
+      throw new Error('staff_message_transfer_target_missing');
+    }
+    try {
+      const sessions = await findOpenlineSessionsByChatIds(apiKey, [chatId]);
+      const session = sessions.get(String(chatId));
+      if (Number(session?.operatorId) === userId) return;
+    } catch (err) {
+      pushLog({
+        question: '',
+        answer: '',
+        handedOff: false,
+        error: `staff_message_lookup: ${err instanceof Error ? err.message : String(err)}`,
+        dialogId,
+      });
+    }
+    await transferSessionToUser(apiKey, botId, chatId, userId);
   }
 
   /**
@@ -1563,7 +2145,7 @@ export function createBotWorker(config) {
   }
 
   /**
-   * Staff takeover: drop pending client debounce, leave the chat, do not answer the employee.
+   * Staff takeover: drop pending client debounce, give the session to the employee, do not answer them.
    *
    * @param {object} event
    * @returns {Promise<void>}
@@ -1638,7 +2220,18 @@ export function createBotWorker(config) {
     }
     if (state.handedOff) return;
 
-    await runTerminal(dialogId, chatId, state, 'A', 'staff_message', '');
+    try {
+      await transferDialogToStaffAuthor(dialogId, chatId, message.authorId, state);
+    } catch (err) {
+      pushLog({
+        question: text,
+        answer: '',
+        handedOff: false,
+        error: `staff_message_transfer: ${err instanceof Error ? err.message : String(err)}`,
+        dialogId,
+      });
+    }
+    await runTerminal(dialogId, chatId, state, 'A', 'staff_message', '', { handoff: false });
     console.log(`ol-bot staff_message leave dialog=${dialogId} author=${message.authorId ?? ''}`);
     pushLog({
       question: text,
@@ -1883,6 +2476,13 @@ export function createBotWorker(config) {
     applyClientIntent(state, emptyClientIntent());
     state.extras.slotsBeforeQualifyFlex = slotsSnapshot(state);
     let listingAmount = null;
+    const prevMoveIn = {
+      routingMoveInDate: state.routingMoveInDate || null,
+      savedMoveInDate: state.savedMoveInDate || null,
+      daysToCheckin: state.extras.days_to_checkin,
+      planningToMove: state.planningToMove || null,
+      moveInWindowEnd: state.extras.moveInWindowEnd,
+    };
     const dateText = clientTextForHydrate(
       looksLikeRobotTemplate(text) ? (freeClientText(text) || '') : text,
     );
@@ -1905,8 +2505,27 @@ export function createBotWorker(config) {
         if (extracted.moveInDate) {
           applyClientMoveInDate(state, extracted.moveInDate, extracted.moveInWindowEnd ?? null);
         }
+        keepBudgetAgainstShownListingPrice(state, extracted, dateText);
         applyClientQualifyExtract(state, extracted);
         listingAmount = extracted.listingPrice;
+        if (listingAmount != null && Number(state.budget) > 0 && Number(listingAmount) === Number(state.budget)) {
+          listingAmount = null;
+        }
+        if (listingAmount != null && (state.shownLinks || []).length) {
+          listingAmount = null;
+        }
+        if (
+          (state.shownLinks || []).length
+          && /\?/.test(dateText)
+          && !clientIntentFlag(state, 'wantsEnd')
+          && (extracted.listingPrice != null || shownCatalogAmountInText(state, dateText) != null)
+        ) {
+          state.extras.clientIntent = {
+            ...(state.extras.clientIntent || {}),
+            offerReject: false,
+            offerRejectReason: false,
+          };
+        }
         state.extras.lastQualifyAreaNamed = Array.isArray(extracted.area) && extracted.area.length > 0;
         state.extras.qualifyExtractDoneThisTurn = true;
       } catch (err) {
@@ -1917,6 +2536,13 @@ export function createBotWorker(config) {
         });
       }
     }
+    state.extras.lastClientText = dateText;
+    state.extras.shownCatalogPriceAskedThisTurn = shownCatalogAmountInText(state, dateText) != null
+      || shownCatalogSavedBudgetInText(state, dateText)
+      || (
+        (state.shownLinks || []).length > 0
+        && /^\?+$/.test(String(dateText || '').trim())
+      );
     const langText = languageSourceText(text);
     const switchTo = explicitLanguageSwitch(state);
     if (switchTo) {
@@ -1936,6 +2562,12 @@ export function createBotWorker(config) {
       && !(alreadyAskedAttachment && Boolean(text));
 
     if (attachmentNeedsAskPath) {
+      state.routingMoveInDate = prevMoveIn.routingMoveInDate;
+      state.savedMoveInDate = prevMoveIn.savedMoveInDate;
+      state.extras.days_to_checkin = prevMoveIn.daysToCheckin;
+      state.planningToMove = prevMoveIn.planningToMove;
+      if (prevMoveIn.moveInWindowEnd) state.extras.moveInWindowEnd = prevMoveIn.moveInWindowEnd;
+      else delete state.extras.moveInWindowEnd;
       const lang = resolveReplyLang(state, text);
       if (text) {
         state.transcript.push(`User: ${text}`);
@@ -2163,6 +2795,15 @@ export function createBotWorker(config) {
       const reason = clientIntentFlag(state, 'wantsOperator') ? 'requested_by_user' : 'booking_confirmed';
       await persistClientTurn(state, dialogId, chatId, text, notify, reason, started);
       await runTerminal(dialogId, chatId, state, 'A', reason, notify);
+      return;
+    }
+
+    if (clientIntentFlag(state, 'wantsEnd')) {
+      const lang = resolveReplyLang(state, text);
+      const bye = await ensureClientOpening(state, lang, await clientNotice('goodbye', lang));
+      state.introduced = true;
+      await persistClientTurn(state, dialogId, chatId, text, bye, 'client_goodbye', started);
+      await runTerminal(dialogId, chatId, state, 'A', 'client_goodbye', bye, { handoff: false });
       return;
     }
 
@@ -2423,69 +3064,18 @@ export function createBotWorker(config) {
       forcedSearch: false,
       searchCallsThisTurn: 0,
       emptySearchLadderDone: false,
+      makeAnswerBlocks: 0,
+      stopToolLoop: false,
     };
     for (const note of state.extras.pendingAnalysisNotes || []) {
       pushAnalysis(runtime.analysis, 'explanation', note.title || 'Category / scenario', 0, note.content);
     }
     state.extras.pendingAnalysisNotes = [];
     const robotTurn = looksLikeRobotTemplate(text);
-    const toolsScope = robotTurn
-      ? 'skill:robot_message'
-      : (state.activeScenario ? `scenario:${state.activeScenario}` : 'main');
-    const tools = restrictChatStatusTool(
-      await loadToolSchemas(toolsScope, templateOpts),
-      state,
-    );
+    const tools = [];
     const scenarioNames = await loadScenarioNames(botDbId);
     const scenarioEnum = [...scenarioNames, 'main'].join('|');
-    tools.push(
-      {
-        type: 'function',
-        function: {
-          name: 'activate_scenario',
-          description: 'Switch active scenario body (or main when scenario=main/null)',
-          parameters: {
-            type: 'object',
-            properties: {
-              scenario: {
-                type: 'string',
-                description: scenarioEnum,
-              },
-            },
-          },
-        },
-      },
-      {
-        type: 'function',
-        function: {
-          name: 'make_answer',
-          description:
-            'Send a compact client-facing message. Only client-visible text. No reasoning, no echo of what the client just said, no urgency/empathy commentary, no filler openers.',
-          parameters: {
-            type: 'object',
-            required: ['text'],
-            properties: {
-              text: {
-                type: 'string',
-                description:
-                  'Short client text. During qualification ask remaining missing fields, maximum two questions. After an offer, one closing question. Do not restate date/budget/type the client just gave; do not add comments like urgency judgments.',
-              },
-            },
-          },
-        },
-      },
-      {
-        type: 'function',
-        function: {
-          name: 'redirect_to_operator',
-          description: 'Silent handoff to operator (terminal B)',
-          parameters: {
-            type: 'object',
-            properties: { reason: { type: 'string' } },
-          },
-        },
-      },
-    );
+    await reloadTurnScopeTools(tools, runtime, state, robotTurn, scenarioEnum, templateOpts);
 
     if (!allowedScenarios && botDbId) {
       allowedScenarios = await loadScenarioNames(botDbId);
@@ -2574,7 +3164,7 @@ export function createBotWorker(config) {
     }
     if (state.unitNumber && state.unitLookupStatus === 'found') {
       const quote = state.extras?.unitQuote || null;
-      const from = quote?.availableFrom || state.extras?.unitAvailableFrom || '';
+      const from = catalogAvailableFromLabel(quote?.availableFrom || state.extras?.unitAvailableFrom || '');
       const currency = quote?.currency || state.extras?.currency || '';
       const band = quote?.priceForPeriod != null
         ? ` For ${quote.periodMonths} months quote ONLY ${quote.priceForPeriod}${currency ? ` ${currency}` : ''}`
@@ -2642,7 +3232,10 @@ export function createBotWorker(config) {
         'HARD RULE — call set_wikibot_in_chat_status(connected) exactly once this turn (first client message). Do not call connected on later turns.',
       );
     }
-    if (state.activeScenario === 'out_of_budget' || state.category === 'out_of_budget') {
+    if (
+      (state.activeScenario === 'out_of_budget' || state.category === 'out_of_budget')
+      && Number(state.period) > 0
+    ) {
       instructionParts.push(
         'Out of budget: get_min_price, then search_apartments and offer the closest catalog options even if they are above budget, a different stay, date, or type. If the shown options use a different stay, date, or type, open with that you can offer options with a different stay length / move-in date / type, then list price and short description, and ask how the option looks. If every shown option is also above the saved budget, also say that you can offer options above the budget; say slightly above only when every shown price is within 20% of the saved budget. If every shown option is above the saved budget and stay/date/type did not change, open with that you can offer options above the budget, then list price and short description, and ask how the option looks. Do not ask the client to raise the budget or change stay/date/type before they see options. If search_apartments returns no options, call it again in this same turn: runtime changes the next catalog filter. Repeat until options appear or the flexible search finishes. Ladder after a reject: other districts → date → type down to studio. Every search option needs a link. Do not leave_chat before studio step unless client asks for a human.',
       );
@@ -2755,6 +3348,10 @@ export function createBotWorker(config) {
               const result = allowedTools.has(name)
                 ? await executeTool(state, name, args, runtime)
                 : { ok: false, error: 'tool_not_in_scope', agentInstruction: 'This tool is not available in the current scope.' };
+              if (name === 'make_answer' && result?.blocked) {
+                runtime.makeAnswerBlocks = (Number(runtime.makeAnswerBlocks) || 0) + 1;
+                if (runtime.makeAnswerBlocks >= 3) runtime.stopToolLoop = true;
+              }
               const summarized = summarizeToolResult(result, state.language);
               runtime.toolTrace.push({ name, args, result: summarized });
               pushAnalysis(
@@ -2801,28 +3398,27 @@ export function createBotWorker(config) {
                 runtime.dateGateAfterMoveIn = dateGateAfterMoveIn(state, live);
                 break;
               }
-              if (
-                name === 'activate_scenario'
-                && result?.ok
-                && result.activeScenario
-              ) {
-                const scenBody = await loadTemplate(`scenario:${result.activeScenario}`, 'instruction', templateOpts);
-                if (scenBody) {
-                  attemptMessages.push({
-                    role: 'system',
-                    content: [
-                      `# Active scenario now: ${result.activeScenario}`,
-                      'Follow this scenario for the rest of THIS turn.',
-                      'You MUST call make_answer with the scenario first client reply before ending.',
-                      'Do not end the turn without a client-facing message.',
-                      '',
-                      String(scenBody).slice(0, 14000),
-                    ].join('\n'),
-                  });
+              if (name === 'activate_scenario' && result?.ok) {
+                await reloadTurnScopeTools(tools, runtime, state, robotTurn, scenarioEnum, templateOpts);
+                if (result.activeScenario) {
+                  const scenBody = await loadTemplate(`scenario:${result.activeScenario}`, 'instruction', templateOpts);
+                  if (scenBody) {
+                    attemptMessages.push({
+                      role: 'system',
+                      content: [
+                        `# Active scenario now: ${result.activeScenario}`,
+                        'Follow this scenario for the rest of THIS turn.',
+                        'You MUST call make_answer with the scenario first client reply before ending.',
+                        'Do not end the turn without a client-facing message.',
+                        '',
+                        String(scenBody).slice(0, 14000),
+                      ].join('\n'),
+                    });
+                  }
                 }
               }
             }
-            if (state.handedOff || runtime.pendingHandoff || runtime.dateGateAfterMoveIn) break;
+            if (state.handedOff || runtime.pendingHandoff || runtime.dateGateAfterMoveIn || runtime.stopToolLoop) break;
             if (await forceEmptySearchLadderIfNeeded(attemptMessages, runtime, state, step)) {
               continue;
             }
@@ -3030,6 +3626,10 @@ export function createBotWorker(config) {
                 const result = allowedTools.has(name)
                   ? await executeTool(state, name, args, runtime)
                   : { ok: false, error: 'tool_not_in_scope', agentInstruction: 'This tool is not available in the current scope.' };
+                if (name === 'make_answer' && result?.blocked) {
+                  runtime.makeAnswerBlocks = (Number(runtime.makeAnswerBlocks) || 0) + 1;
+                  if (runtime.makeAnswerBlocks >= 3) runtime.stopToolLoop = true;
+                }
                 runtime.toolTrace.push({ name, args, result: summarizeToolResult(result, state.language) });
                 retryMessages.push({
                   role: 'tool',
@@ -3037,7 +3637,7 @@ export function createBotWorker(config) {
                   content: JSON.stringify(result),
                 });
               }
-              if (runtime.pendingAnswers.length) break;
+              if (runtime.pendingAnswers.length || runtime.stopToolLoop) break;
               continue;
             }
             const retryRaw = String(retryChoice.content || '').trim();
@@ -3143,12 +3743,17 @@ export function createBotWorker(config) {
         state.extras.postponedClosed = true;
         runtime.pendingHandoff = { mode: 'A', reason: 'postponed_keep_far' };
         safetyTag = 'postponed_keep_far_empty_reply_safety';
-      } else if (state.unitLookupStatus === 'found' && state.unitNumber) {
+      } else if (
+        state.unitLookupStatus === 'found'
+        && state.unitNumber
+        && !clientIntentFlag(state, 'offerReject')
+        && !clientIntentFlag(state, 'wantsEnd')
+      ) {
         const quote = state.extras?.unitQuote;
         if (quote && quote.fitsMoveIn === false) {
           notice = await clientNotice('unit_fit', lang, {
             unit: state.unitNumber,
-            availableFrom: quote.availableFrom || (lang === 'ru' ? 'указанной даты' : 'its date'),
+            availableFrom: catalogAvailableFromLabel(quote.availableFrom) || (lang === 'ru' ? 'указанной даты' : 'its date'),
             maxMoveInSuffix: quote.maxMoveIn
               ? (lang === 'ru' ? `, окно до ${quote.maxMoveIn}` : `, max window ${quote.maxMoveIn}`)
               : '',
@@ -3174,7 +3779,7 @@ export function createBotWorker(config) {
           const link = String(quote.link || '').trim();
           notice = await clientNotice('unit_quote', lang, {
             unit: state.unitNumber,
-            availableFrom: quote.availableFrom || (lang === 'ru' ? 'уточняется' : 'TBC'),
+            availableFrom: catalogAvailableFromLabel(quote.availableFrom) || (lang === 'ru' ? 'уточняется' : 'TBC'),
             period: state.period,
             price: quote.priceForPeriod,
             currencySuffix: cur ? ` ${cur}` : '',
@@ -3192,46 +3797,24 @@ export function createBotWorker(config) {
           safetyTag = 'unit_empty_reply_safety';
         }
       } else if (state.unitLookupStatus === 'not_found' && state.unitNumber) {
-        const missKey = await nextUnrepeatedQualifyNoticeKey(state);
-        if (state.extras?.lastSearchNotFound) {
-          const safety = await emptySearchSafetyReply(state, lang, clientNotice);
-          notice = safety.notice;
-          safetyTag = safety.safetyTag;
-          if (safety.handoffReason) {
-            runtime.pendingHandoff = { mode: 'A', reason: safety.handoffReason };
-          }
-        } else if (missKey !== 'continue_known') {
-          reaskKey = missKey;
-          notice = await clientNotice(missKey, lang);
-          safetyTag = 'unit_miss_empty_reply_safety';
-        } else {
-          notice = lang === 'ru'
-            ? `Юнит ${state.unitNumber} сейчас недоступен. Подберу альтернативы по вашим параметрам.`
-            : `Unit ${state.unitNumber} is currently unavailable. I will look for alternatives with your filters.`;
-          safetyTag = 'unit_miss_empty_reply_safety';
+        const recovered = await emptyReplyRecover(state, lang, runtime);
+        const missLead = lang === 'ru'
+          ? `Юнит ${state.unitNumber} сейчас недоступен.`
+          : lang === 'yue'
+            ? `單位 ${state.unitNumber} 而家未能提供。`
+            : `Unit ${state.unitNumber} is currently unavailable.`;
+        notice = `${missLead}\n\n${recovered.notice}`.trim();
+        safetyTag = recovered.safetyTag === 'qualify_empty_reply_safety'
+          ? 'unit_miss_empty_reply_safety'
+          : recovered.safetyTag;
+        reaskKey = recovered.reaskKey;
+        if (recovered.handoffReason) {
+          runtime.pendingHandoff = { mode: 'A', reason: recovered.handoffReason };
         }
-      } else if (state.extras?.lastSearchNotFound) {
-        const safety = await emptySearchSafetyReply(state, lang, clientNotice);
-        notice = safety.notice;
-        safetyTag = safety.safetyTag;
-        if (safety.handoffReason) {
-          runtime.pendingHandoff = { mode: 'A', reason: safety.handoffReason };
-        }
-      } else if (handoffSearchGate(state)) {
-        const gate = handoffSearchGate(state);
-        reaskKey = gate?.error === 'offer_feedback_required'
-          ? 'ask_offer_feedback'
-          : await nextUnrepeatedQualifyNoticeKey(state);
-        notice = await clientNotice(reaskKey, lang);
-        if (clientKbQuestion(state) === 'long_stay') {
-          const stayLead = lang === 'ru'
-            ? 'Да, срок аренды от 1 до 12 месяцев.'
-            : lang === 'yue'
-              ? '可以，租期一般係 1 至 12 個月。'
-              : 'Yes, stays can be from 1 to 12 months.';
-          notice = `${stayLead}\n\n${notice}`.trim();
-        }
-        safetyTag = 'search_gate_empty_reply_safety';
+      } else if (clientIntentFlag(state, 'wantsEnd')) {
+        notice = await clientNotice('goodbye', lang);
+        runtime.pendingHandoff = { mode: 'A', reason: 'client_goodbye', handoff: false };
+        safetyTag = 'goodbye_empty_reply_safety';
       } else if (!state.introduced) {
         notice = await clientNotice('greeting', lang);
         safetyTag = 'greeting_empty_reply_safety';
@@ -3240,17 +3823,12 @@ export function createBotWorker(config) {
         runtime.pendingHandoff = { mode: 'A', reason: 'non_target' };
         safetyTag = 'non_target_empty_reply_safety';
       } else {
-        const emptyGate = await assertHandoffAllowed(state, 'empty_reply');
-        if (emptyGate) {
-          reaskKey = emptyGate.error === 'offer_feedback_required'
-            ? 'ask_offer_feedback'
-            : await nextUnrepeatedQualifyNoticeKey(state);
-          notice = await clientNotice(reaskKey, lang);
-          safetyTag = `empty_reply_blocked:${emptyGate.error}`;
-        } else {
-          runtime.pendingHandoff = { mode: 'A', reason: 'empty_reply' };
-          notice = await clientNotice('fallback', lang);
-          safetyTag = 'empty_reply_handoff';
+        const recovered = await emptyReplyRecover(state, lang, runtime);
+        notice = recovered.notice;
+        safetyTag = recovered.safetyTag;
+        reaskKey = recovered.reaskKey;
+        if (recovered.handoffReason) {
+          runtime.pendingHandoff = { mode: 'A', reason: recovered.handoffReason };
         }
       }
       runtime.reaskKey = reaskKey;

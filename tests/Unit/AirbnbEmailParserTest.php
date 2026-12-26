@@ -146,6 +146,18 @@ TXT
         $this->assertSame('$7,275 HKD', $parsed['earnings_total']);
     }
 
+    public function test_invalid_inquiry_without_thread_id(): void
+    {
+        $parser = new AirbnbEmailParser;
+
+        $this->expectException(\App\Exceptions\AirbnbInvalidEmailException::class);
+        $parser->parse(
+            'BOOKING_INITIAL_INQUIRY',
+            'Mei sent an inquiry for Jan 15 – May 15, 2027',
+            'RESPOND TO MEI’S INQUIRY',
+        );
+    }
+
     public function test_ignores_reminder_template(): void
     {
         $parser = new AirbnbEmailParser;

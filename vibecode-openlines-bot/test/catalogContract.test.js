@@ -17,7 +17,11 @@ import {
   executeTool,
   findByUnitNumber,
   findCatalogByListedPrice,
+  keepBudgetAgainstShownListingPrice,
   searchFiltersReady,
+  shownCatalogAmountInText,
+  shownCatalogHasAmount,
+  shownCatalogSavedBudgetInText,
 } from '../lib/tools.js';
 import { createDialogState } from '../lib/state.js';
 import { coerceTypesForApartmentIntent } from '../lib/types.js';
@@ -234,4 +238,39 @@ test('listed price lookup uses catalog headline and ladder prices', () => {
   ], 2);
   assert.equal(findCatalogByListedPrice(2, 8900).length, 0);
   assert.equal(findCatalogByListedPrice(2, 14800)[0]?.uid, 'ladder-hit');
+});
+
+test('shown catalog price question does not replace the saved client budget', () => {
+  setApartmentsCache([
+    {
+      uid: '328909883953',
+      apartmentId: 328909883953,
+      title: 'Studio, 21 Mui Fong Street, Sai Ying Pun',
+      link: 'https://colife.hk/tproduct/328909883953-studio-21-mui-fong-street-sai-ying-pun',
+      type: 'Studio',
+      price: 23900,
+      priceVariants: [{ period: '6 months', price: '23900' }],
+    },
+  ], 2);
+  const state = createDialogState();
+  state.extras.portalId = 2;
+  state.budget = 8000;
+  state.shownLinks = ['https://colife.hk/tproduct/328909883953-studio-21-mui-fong-street-sai-ying-pun'];
+  assert.equal(shownCatalogHasAmount(state, 23900), true);
+  assert.equal(shownCatalogAmountInText(state, '$22000 per month?\n23900??'), 23900);
+  const extracted = { budget: 23900, listingPrice: null };
+  keepBudgetAgainstShownListingPrice(state, extracted, '$23900 per month?');
+  assert.equal(extracted.budget, null);
+  assert.equal(extracted.listingPrice, 23900);
+  const mixedAsk = { budget: 22000, listingPrice: null };
+  keepBudgetAgainstShownListingPrice(state, mixedAsk, '$22000 per month?\n23900??');
+  assert.equal(mixedAsk.budget, null);
+  assert.equal(mixedAsk.listingPrice, 23900);
+  const raised = { budget: 23900, listingPrice: null };
+  keepBudgetAgainstShownListingPrice(state, raised, 'my budget is 23900');
+  assert.equal(raised.budget, 23900);
+  assert.equal(shownCatalogSavedBudgetInText(state, '$8000 per month?'), true);
+  assert.equal(shownCatalogSavedBudgetInText(state, '$22000 per month?\n23900??'), false);
+  state.budget = 10000;
+  assert.equal(shownCatalogSavedBudgetInText(state, 'There won\'t be any private options within 10k?'), true);
 });

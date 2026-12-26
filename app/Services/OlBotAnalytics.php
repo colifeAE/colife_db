@@ -58,6 +58,7 @@ class OlBotAnalytics
             $byBucket = [
                 'unknown' => 0,
                 'user_requested' => 0,
+                'staff' => 0,
                 'rule' => 0,
             ];
             foreach ($weekBuckets as $b) {
@@ -83,6 +84,7 @@ class OlBotAnalytics
                 'escalated_pct' => $chats > 0 ? round($escalated * 100 / $chats, 1) : 0,
                 'escalate_unknown' => $byBucket['unknown'],
                 'escalate_user_requested' => $byBucket['user_requested'],
+                'escalate_staff' => $byBucket['staff'],
                 'escalate_rule' => $byBucket['rule'],
                 'credits' => round((float) $row->credits, 3),
             ];

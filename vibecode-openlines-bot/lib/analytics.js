@@ -1,7 +1,7 @@
 import { getPool, query } from './db.js';
 import { detectLangFromTranscript } from './reply.js';
 import { applyClientIntent } from './clientIntent.js';
-import { rememberShownCatalogFromText, upcomingClientMoveInDate } from './searchApartment.js';
+import { normalizeCatalogLink, rememberShownCatalogFromText, upcomingClientMoveInDate } from './searchApartment.js';
 
 /**
  * Qualify filters snapshot for turn meta / restore.
@@ -54,8 +54,26 @@ export function qualifyFiltersFromState(state) {
     unitLookupStatus: state?.unitLookupStatus || null,
     searchAttempts: Number(state?.searchAttempts) || 0,
     emptySearchMisses: Number(state?.extras?.emptySearchMisses) || 0,
-    shownLinks: Array.isArray(state?.shownLinks) ? state.shownLinks : [],
+    shownLinks: normalizeShownLinks(state?.shownLinks),
   };
+}
+
+/**
+ * Catalog URLs without BBCode tails, duplicates, or empty values.
+ *
+ * @param {unknown} links
+ * @returns {string[]}
+ */
+export function normalizeShownLinks(links) {
+  if (!Array.isArray(links)) return [];
+  /** @type {string[]} */
+  const out = [];
+  for (const raw of links) {
+    const url = normalizeCatalogLink(raw);
+    if (!url || out.includes(url)) continue;
+    out.push(url);
+  }
+  return out;
 }
 
 /**
@@ -127,7 +145,7 @@ export function applyPersistedQualifyFilters(state, meta) {
     state.extras.emptySearchMisses = Number(filters.emptySearchMisses);
   }
   if (Array.isArray(filters.shownLinks) && filters.shownLinks.length) {
-    state.shownLinks = filters.shownLinks.map(String);
+    state.shownLinks = normalizeShownLinks(filters.shownLinks);
   }
 }
 
@@ -469,13 +487,16 @@ export async function restoreDialogFromDb(dialogId, chatId, state, botDbId = nul
 
 /**
  * @param {string} reason
- * @returns {'unknown'|'user_requested'|'rule'|null}
+ * @returns {'unknown'|'user_requested'|'staff'|'rule'|null}
  */
 export function bucketEscalateReason(reason) {
   const t = String(reason || '').toLowerCase();
   if (!t) return null;
   if (t.includes('requested_by_user') || t.includes('booking_confirmed') || t.includes('user_requested')) {
     return 'user_requested';
+  }
+  if (t.includes('staff_pickup') || t.includes('staff_message')) {
+    return 'staff';
   }
   if (t.includes('qualify_stall') || t.includes('unknown') || t.includes('unclear')) {
     return 'unknown';

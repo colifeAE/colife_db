@@ -5,6 +5,7 @@ const ALLOWED_KB_QUESTIONS = new Set(['long_stay', 'whatsapp', 'discount']);
  * @returns {{
  *   wantsOperator: boolean,
  *   wantsBooking: boolean,
+ *   wantsEnd: boolean,
  *   offerReject: boolean,
  *   offerRejectReason: boolean,
  *   affirmative: boolean,
@@ -26,6 +27,7 @@ export function emptyClientIntent() {
   return {
     wantsOperator: false,
     wantsBooking: false,
+    wantsEnd: false,
     offerReject: false,
     offerRejectReason: false,
     affirmative: false,
@@ -63,7 +65,8 @@ export function normalizeClientIntent(raw) {
   const intent = emptyClientIntent();
   intent.wantsOperator = flagTrue(payload.wants_operator ?? payload.wantsOperator);
   intent.wantsBooking = flagTrue(payload.wants_booking ?? payload.wantsBooking);
-  intent.offerReject = flagTrue(payload.offer_reject ?? payload.offerReject) && !intent.wantsOperator;
+  intent.wantsEnd = flagTrue(payload.wants_end ?? payload.wantsEnd) && !intent.wantsOperator;
+  intent.offerReject = flagTrue(payload.offer_reject ?? payload.offerReject) && !intent.wantsOperator && !intent.wantsEnd;
   intent.offerRejectReason = flagTrue(payload.offer_reject_reason ?? payload.offerRejectReason);
   intent.affirmative = flagTrue(payload.affirmative);
   intent.negative = flagTrue(payload.negative) && !intent.affirmative;

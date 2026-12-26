@@ -14,9 +14,50 @@ import {
   confirmClientKbQuestion,
   confirmClientAllOptions,
   setAllOptionsConfirmTestHook,
+  confirmClientMoreOptions,
+  setMoreOptionsConfirmTestHook,
+  confirmClientWantsBooking,
+  setBookingConfirmTestHook,
+  confirmClientWantsOperator,
+  setOperatorConfirmTestHook,
+  confirmClientWantsEnd,
+  setEndConfirmTestHook,
+  confirmClientTenantIntent,
+  setTenantConfirmTestHook,
+  confirmClientOfferReject,
+  setOfferRejectConfirmTestHook,
+  confirmClientSharingAccept,
+  setSharingAcceptConfirmTestHook,
+  confirmClientAffirmative,
+  setAffirmativeConfirmTestHook,
+  confirmClientNegative,
+  setNegativeConfirmTestHook,
+  confirmClientFlexAccept,
+  setFlexAcceptConfirmTestHook,
+  confirmClientFlexReject,
+  setFlexRejectConfirmTestHook,
+  confirmClientShortTermAccept,
+  setShortTermAcceptConfirmTestHook,
+  confirmClientOfferRejectReason,
+  setOfferRejectReasonConfirmTestHook,
+  confirmClientLeadIntent,
+  setLeadIntentConfirmTestHook,
+  confirmClientHousingRoom,
+  setHousingRoomConfirmTestHook,
+  confirmClientWholeApartment,
+  setWholeApartmentConfirmTestHook,
+  confirmClientQualifyRefusal,
+  setQualifyRefusalConfirmTestHook,
+  confirmClientGreetingOnly,
+  setGreetingOnlyConfirmTestHook,
+  confirmClientImageMention,
+  setImageMentionConfirmTestHook,
+  confirmClientAreaFlexible,
+  setAreaFlexibleConfirmTestHook,
 } from '../lib/qualifyExtract.js';
 import { warmTestHandbooks } from './helpers.js';
 import {
+  askedFieldsFromClassifyPayload,
   classifyAskedQualifyFields,
   normalizeAskedQualifyFields,
   setAskedQualifyFieldsTestHook,
@@ -203,6 +244,32 @@ test('whole apartment after shown rooms declines a second sharing offer', () => 
   assert.equal(state.extras.oobSharingDeclined, true);
 });
 
+test('confirmed whole apartment keeps already saved apartment types', () => {
+  const state = createDialogState();
+  state.apartmentType = 'apartment';
+  state.types = [0, 1, 2, 3];
+  applyClientQualifyExtract(state, validateClientQualifyExtract('I only want an apartment, not a room', {
+    whole_apartment: true,
+    housing_room: false,
+    housing_both: false,
+  }));
+  assert.deepEqual(state.types, [0, 1, 2, 3]);
+});
+
+test('a private-options question does not decline sharing or clear types', () => {
+  const state = createDialogState();
+  state.apartmentType = 'apartment';
+  state.types = [0, 1, 2, 3];
+  state.extras.oobRoomsOffered = true;
+  applyClientQualifyExtract(state, validateClientQualifyExtract('There won\'t be any private options within 10k?', {
+    whole_apartment: false,
+    housing_room: false,
+    housing_both: false,
+  }));
+  assert.deepEqual(state.types, [0, 1, 2, 3]);
+  assert.equal(state.extras.oobSharingDeclined, undefined);
+});
+
 test('null extract does not clear a saved budget or period', () => {
   const state = createDialogState();
   state.budget = 12000;
@@ -264,6 +331,8 @@ test('asked qualify fields keep only known names from the model', async () => {
     normalizeAskedQualifyFields(['move_in', 'area', 'period', 'move_in', 'budget']),
     ['move_in', 'area', 'period', 'budget'],
   );
+  assert.deepEqual(askedFieldsFromClassifyPayload({ asked_fields: false }), []);
+  assert.deepEqual(normalizeAskedQualifyFields({ asked_fields: false, showed_catalog: true }), []);
   setAskedQualifyFieldsTestHook(() => ({ asked_fields: ['move_in', 'stay', 'type'] }));
   const classified = await classifyAskedQualifyFields({
     apiKey: 'test',
@@ -271,7 +340,27 @@ test('asked qualify fields keep only known names from the model', async () => {
     text: 'When do you want to arrive?',
   });
   assert.deepEqual(classified.fields, ['move_in', 'type']);
+  setAskedQualifyFieldsTestHook(() => ({ asked_fields: false, showed_catalog: true }));
+  const catalogReply = await classifyAskedQualifyFields({
+    apiKey: 'test',
+    model: 'test',
+    text: 'Here are the options. How do they look?',
+  });
+  assert.deepEqual(catalogReply.fields, []);
   setAskedQualifyFieldsTestHook(null);
+});
+
+test('shared-room question after an apartment offer does not switch type to room', () => {
+  const state = createDialogState();
+  state.apartmentType = 'apartment';
+  state.types = [0];
+  state.shownLinks = ['https://colife.hk/tproduct/1'];
+  applyClientQualifyExtract(state, validateClientQualifyExtract('This is shared living room and bathrr?', {
+    housing_room: true,
+    sharing_accept: false,
+  }));
+  assert.equal(state.apartmentType, 'apartment');
+  assert.deepEqual(state.types, [0]);
 });
 
 test('kb question confirm keeps only a matching knowledge question', async () => {
@@ -309,4 +398,381 @@ test('all options confirm keeps only a request to see every listing', async () =
   });
   assert.equal(ask.allOptions, true);
   setAllOptionsConfirmTestHook(null);
+});
+
+test('more options confirm keeps only a request for the next listings', async () => {
+  setMoreOptionsConfirmTestHook(() => ({ more_options: false }));
+  const budgetAsk = await confirmClientMoreOptions({
+    apiKey: 'test',
+    model: 'test',
+    text: 'There won\'t be any private options within 10k?',
+  });
+  assert.equal(budgetAsk.moreOptions, false);
+  setMoreOptionsConfirmTestHook(() => ({ more_options: true }));
+  const more = await confirmClientMoreOptions({
+    apiKey: 'test',
+    model: 'test',
+    text: 'Can you send more options?',
+  });
+  assert.equal(more.moreOptions, true);
+  setMoreOptionsConfirmTestHook(null);
+});
+
+test('booking confirm keeps only a viewing or booking request', async () => {
+  setBookingConfirmTestHook(() => ({ wants_booking: false }));
+  const interest = await confirmClientWantsBooking({
+    apiKey: 'test',
+    model: 'test',
+    text: 'Interested in unit 42.2',
+  });
+  assert.equal(interest.wantsBooking, false);
+  const wantUnit = await confirmClientWantsBooking({
+    apiKey: 'test',
+    model: 'test',
+    text: 'I want unit 42.2 from 15 May 2027 for 5 months',
+  });
+  assert.equal(wantUnit.wantsBooking, false);
+  const quotedViewing = await confirmClientWantsBooking({
+    apiKey: 'test',
+    model: 'test',
+    text: '>>In the meantime, our support team is working on the issue and will confirm a date and time to fix it shortly. Would it be possible for us to come by for two quick viewings: today at 4:30 pm and tomorrow at 3:00 pm?\nToday is not possible. Let\'s do another day',
+  });
+  assert.equal(quotedViewing.wantsBooking, false);
+  setBookingConfirmTestHook(() => ({ wants_booking: true }));
+  const book = await confirmClientWantsBooking({
+    apiKey: 'test',
+    model: 'test',
+    text: 'Can I book this unit?',
+  });
+  assert.equal(book.wantsBooking, true);
+  setBookingConfirmTestHook(null);
+});
+
+test('operator confirm keeps only a request for a human', async () => {
+  setOperatorConfirmTestHook(() => ({ wants_operator: false }));
+  const interest = await confirmClientWantsOperator({
+    apiKey: 'test',
+    model: 'test',
+    text: 'Interested in unit 42.2',
+  });
+  assert.equal(interest.wantsOperator, false);
+  setOperatorConfirmTestHook(() => ({ wants_operator: true }));
+  const manager = await confirmClientWantsOperator({
+    apiKey: 'test',
+    model: 'test',
+    text: 'Can I speak to a manager?',
+  });
+  assert.equal(manager.wantsOperator, true);
+  setOperatorConfirmTestHook(null);
+});
+
+test('end confirm rejects look-first thanks and keeps a close', async () => {
+  setEndConfirmTestHook(() => ({ wants_end: false }));
+  const look = await confirmClientWantsEnd({
+    apiKey: 'test',
+    model: 'test',
+    text: 'I see, I will have a look first thanks',
+  });
+  assert.equal(look.wantsEnd, false);
+  setEndConfirmTestHook(() => ({ wants_end: true }));
+  const close = await confirmClientWantsEnd({
+    apiKey: 'test',
+    model: 'test',
+    text: 'no need then, it is too high and out of my budget, thank you',
+  });
+  assert.equal(close.wantsEnd, true);
+  setEndConfirmTestHook(null);
+});
+
+test('tenant confirm rejects quoted support text', async () => {
+  setTenantConfirmTestHook(() => ({ tenant: false }));
+  const quoted = await confirmClientTenantIntent({
+    apiKey: 'test',
+    model: 'test',
+    text: '>>In the meantime, our support team is working on the issue and will confirm a date and time to fix it shortly. Would it be possible for us to come by for two quick viewings: today at 4:30 pm and tomorrow at 3:00 pm?\nToday is not possible. Let\'s do another day',
+  });
+  assert.equal(quoted.tenant, false);
+  setTenantConfirmTestHook(() => ({ tenant: true }));
+  const resident = await confirmClientTenantIntent({
+    apiKey: 'test',
+    model: 'test',
+    text: 'I already live in your apartment, the tap is leaking',
+  });
+  assert.equal(resident.tenant, true);
+  setTenantConfirmTestHook(null);
+});
+
+test('offer reject confirm keeps only a refusal of shown options', async () => {
+  setOfferRejectConfirmTestHook(() => ({ offer_reject: false }));
+  const price = await confirmClientOfferReject({
+    apiKey: 'test',
+    model: 'test',
+    text: '$22000 per month? 23900??',
+  });
+  assert.equal(price.offerReject, false);
+  const budgetAsk = await confirmClientOfferReject({
+    apiKey: 'test',
+    model: 'test',
+    text: 'There won\'t be any private options within 10k?',
+  });
+  assert.equal(budgetAsk.offerReject, false);
+  setOfferRejectConfirmTestHook(() => ({ offer_reject: true }));
+  const reject = await confirmClientOfferReject({
+    apiKey: 'test',
+    model: 'test',
+    text: 'No, these do not suit me, show other options',
+  });
+  assert.equal(reject.offerReject, true);
+  setOfferRejectConfirmTestHook(null);
+});
+
+test('sharing accept confirm rejects a bathroom question', async () => {
+  setSharingAcceptConfirmTestHook(() => ({ sharing_accept: false }));
+  const bathroom = await confirmClientSharingAccept({
+    apiKey: 'test',
+    model: 'test',
+    text: 'This is shared living room and bathrr?',
+  });
+  assert.equal(bathroom.sharingAccept, false);
+  setSharingAcceptConfirmTestHook(() => ({ sharing_accept: true }));
+  const room = await confirmClientSharingAccept({
+    apiKey: 'test',
+    model: 'test',
+    text: 'Ok, a room in a shared apartment is fine',
+  });
+  assert.equal(room.sharingAccept, true);
+  setSharingAcceptConfirmTestHook(null);
+});
+
+test('affirmative confirm keeps only agreement with the previous question', async () => {
+  setAffirmativeConfirmTestHook(() => ({ affirmative: false }));
+  const budget = await confirmClientAffirmative({
+    apiKey: 'test',
+    model: 'test',
+    text: 'What is your monthly budget?',
+  });
+  assert.equal(budget.affirmative, false);
+  setAffirmativeConfirmTestHook(() => ({ affirmative: true }));
+  const yes = await confirmClientAffirmative({
+    apiKey: 'test',
+    model: 'test',
+    text: 'Yes I am',
+  });
+  assert.equal(yes.affirmative, true);
+  setAffirmativeConfirmTestHook(null);
+});
+
+test('negative confirm keeps only a refusal of the previous question', async () => {
+  setNegativeConfirmTestHook(() => ({ negative: false }));
+  const price = await confirmClientNegative({
+    apiKey: 'test',
+    model: 'test',
+    text: '$22000 per month?',
+  });
+  assert.equal(price.negative, false);
+  setNegativeConfirmTestHook(() => ({ negative: true }));
+  const no = await confirmClientNegative({
+    apiKey: 'test',
+    model: 'test',
+    text: 'No, I cannot move in earlier',
+  });
+  assert.equal(no.negative, true);
+  setNegativeConfirmTestHook(null);
+});
+
+test('flex confirms keep only agreement or refusal of a shown alternative', async () => {
+  setFlexAcceptConfirmTestHook(() => ({ flex_accept: false }));
+  const ask = await confirmClientFlexAccept({
+    apiKey: 'test',
+    model: 'test',
+    text: 'How much is this one?',
+  });
+  assert.equal(ask.flexAccept, false);
+  setFlexAcceptConfirmTestHook(() => ({ flex_accept: true }));
+  const accept = await confirmClientFlexAccept({
+    apiKey: 'test',
+    model: 'test',
+    text: 'Yes, that stay works',
+  });
+  assert.equal(accept.flexAccept, true);
+  setFlexAcceptConfirmTestHook(null);
+  setFlexRejectConfirmTestHook(() => ({ flex_reject: false }));
+  const dateAsk = await confirmClientFlexReject({
+    apiKey: 'test',
+    model: 'test',
+    text: 'Is this available in January?',
+  });
+  assert.equal(dateAsk.flexReject, false);
+  setFlexRejectConfirmTestHook(() => ({ flex_reject: true }));
+  const reject = await confirmClientFlexReject({
+    apiKey: 'test',
+    model: 'test',
+    text: 'No, I cannot stay that long',
+  });
+  assert.equal(reject.flexReject, true);
+  setFlexRejectConfirmTestHook(null);
+});
+
+test('short term accept confirm keeps only agreement to 30 days', async () => {
+  setShortTermAcceptConfirmTestHook(() => ({ short_term_accept: false }));
+  const weeks = await confirmClientShortTermAccept({
+    apiKey: 'test',
+    model: 'test',
+    text: 'I still need 2 weeks',
+  });
+  assert.equal(weeks.shortTermAccept, false);
+  setShortTermAcceptConfirmTestHook(() => ({ short_term_accept: true }));
+  const yes = await confirmClientShortTermAccept({
+    apiKey: 'test',
+    model: 'test',
+    text: 'Yes I am',
+  });
+  assert.equal(yes.shortTermAccept, true);
+  setShortTermAcceptConfirmTestHook(null);
+});
+
+test('offer reject reason confirm keeps only a named refusal reason', async () => {
+  setOfferRejectReasonConfirmTestHook(() => ({ offer_reject_reason: false }));
+  const bare = await confirmClientOfferRejectReason({
+    apiKey: 'test',
+    model: 'test',
+    text: 'No',
+  });
+  assert.equal(bare.offerRejectReason, false);
+  setOfferRejectReasonConfirmTestHook(() => ({ offer_reject_reason: true }));
+  const named = await confirmClientOfferRejectReason({
+    apiKey: 'test',
+    model: 'test',
+    text: 'Too expensive, show cheaper rooms',
+  });
+  assert.equal(named.offerRejectReason, true);
+  setOfferRejectReasonConfirmTestHook(null);
+});
+
+test('lead intent confirm keeps recruiting only when the message is a job request', async () => {
+  setLeadIntentConfirmTestHook(() => ({ lead_intent: 'rental' }));
+  const rental = await confirmClientLeadIntent({
+    apiKey: 'test',
+    model: 'test',
+    text: 'Need a studio from January',
+    claimed: 'recruiting',
+  });
+  assert.equal(rental.leadIntent, 'rental');
+  setLeadIntentConfirmTestHook(() => ({ lead_intent: 'recruiting' }));
+  const job = await confirmClientLeadIntent({
+    apiKey: 'test',
+    model: 'test',
+    text: 'Can I apply for a job with you?',
+    claimed: 'recruiting',
+  });
+  assert.equal(job.leadIntent, 'recruiting');
+  setLeadIntentConfirmTestHook(null);
+});
+
+test('whole apartment confirm rejects a private-options budget question', async () => {
+  setWholeApartmentConfirmTestHook(() => ({ whole_apartment: false }));
+  const question = await confirmClientWholeApartment({
+    apiKey: 'test',
+    model: 'test',
+    text: 'There won\'t be any private options within 10k?',
+  });
+  assert.equal(question.wholeApartment, false);
+  setWholeApartmentConfirmTestHook(() => ({ whole_apartment: true }));
+  const want = await confirmClientWholeApartment({
+    apiKey: 'test',
+    model: 'test',
+    text: 'I only want an apartment, not a room',
+  });
+  assert.equal(want.wholeApartment, true);
+  setWholeApartmentConfirmTestHook(null);
+});
+
+test('qualify refusal confirm keeps only a refusal to name a missing field', async () => {
+  setQualifyRefusalConfirmTestHook(() => ({ qualify_refusal: false }));
+  const vague = await confirmClientQualifyRefusal({
+    apiKey: 'test',
+    model: 'test',
+    text: 'I do not know the exact date yet',
+  });
+  assert.equal(vague.qualifyRefusal, false);
+  setQualifyRefusalConfirmTestHook(() => ({ qualify_refusal: true }));
+  const refuse = await confirmClientQualifyRefusal({
+    apiKey: 'test',
+    model: 'test',
+    text: 'I will not say my budget',
+  });
+  assert.equal(refuse.qualifyRefusal, true);
+  setQualifyRefusalConfirmTestHook(null);
+});
+
+test('greeting only confirm keeps only a bare greeting', async () => {
+  setGreetingOnlyConfirmTestHook(() => ({ greeting_only: false }));
+  const rental = await confirmClientGreetingOnly({
+    apiKey: 'test',
+    model: 'test',
+    text: 'Hi, I need a studio',
+  });
+  assert.equal(rental.greetingOnly, false);
+  setGreetingOnlyConfirmTestHook(() => ({ greeting_only: true }));
+  const hi = await confirmClientGreetingOnly({
+    apiKey: 'test',
+    model: 'test',
+    text: 'Hello',
+  });
+  assert.equal(hi.greetingOnly, true);
+  setGreetingOnlyConfirmTestHook(null);
+});
+
+test('image mention confirm keeps only a sent-photo claim', async () => {
+  setImageMentionConfirmTestHook(() => ({ image_mention: false }));
+  const ask = await confirmClientImageMention({
+    apiKey: 'test',
+    model: 'test',
+    text: 'Can you send a picture of the room?',
+  });
+  assert.equal(ask.imageMention, false);
+  setImageMentionConfirmTestHook(() => ({ image_mention: true }));
+  const sent = await confirmClientImageMention({
+    apiKey: 'test',
+    model: 'test',
+    text: 'I already sent a photo',
+  });
+  assert.equal(sent.imageMention, true);
+  setImageMentionConfirmTestHook(null);
+});
+
+test('area flexible confirm keeps only any-area or change-area', async () => {
+  setAreaFlexibleConfirmTestHook(() => ({ area_flexible: false }));
+  const named = await confirmClientAreaFlexible({
+    apiKey: 'test',
+    model: 'test',
+    text: 'Is this in Central?',
+  });
+  assert.equal(named.areaFlexible, false);
+  setAreaFlexibleConfirmTestHook(() => ({ area_flexible: true }));
+  const any = await confirmClientAreaFlexible({
+    apiKey: 'test',
+    model: 'test',
+    text: 'Any area is fine',
+  });
+  assert.equal(any.areaFlexible, true);
+  setAreaFlexibleConfirmTestHook(null);
+});
+
+test('housing room confirm rejects a shared-room question', async () => {
+  setHousingRoomConfirmTestHook(() => ({ housing_room: false }));
+  const question = await confirmClientHousingRoom({
+    apiKey: 'test',
+    model: 'test',
+    text: 'Is it shared room?',
+  });
+  assert.equal(question.housingRoom, false);
+  setHousingRoomConfirmTestHook(() => ({ housing_room: true }));
+  const want = await confirmClientHousingRoom({
+    apiKey: 'test',
+    model: 'test',
+    text: 'I need a single room',
+  });
+  assert.equal(want.housingRoom, true);
+  setHousingRoomConfirmTestHook(null);
 });

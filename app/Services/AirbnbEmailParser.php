@@ -2,8 +2,8 @@
 
 namespace App\Services;
 
+use App\Exceptions\AirbnbInvalidEmailException;
 use Carbon\Carbon;
-use RuntimeException;
 
 class AirbnbEmailParser
 {
@@ -74,7 +74,7 @@ class AirbnbEmailParser
         $guestName = $this->inquiryGuestName($subject, $text);
         $threadId = $this->threadId($text);
         if ($threadId === '') {
-            throw new RuntimeException('Airbnb inquiry email has no thread id.');
+            throw new AirbnbInvalidEmailException('Airbnb inquiry email has no thread id.');
         }
 
         return $this->payload(
@@ -95,12 +95,12 @@ class AirbnbEmailParser
     {
         $threadId = $this->threadId($text);
         if ($threadId === '') {
-            throw new RuntimeException('Airbnb guest message email has no thread id.');
+            throw new AirbnbInvalidEmailException('Airbnb guest message email has no thread id.');
         }
 
         $guestName = $this->guestMessageName($text);
         if ($guestName === '') {
-            throw new RuntimeException('Airbnb guest message email has no guest name.');
+            throw new AirbnbInvalidEmailException('Airbnb guest message email has no guest name.');
         }
 
         return $this->payload(
@@ -122,12 +122,12 @@ class AirbnbEmailParser
     {
         $code = $this->reservationCode($text);
         if ($code === '') {
-            throw new RuntimeException('Airbnb reservation request email has no reservation code.');
+            throw new AirbnbInvalidEmailException('Airbnb reservation request email has no reservation code.');
         }
 
         $guestName = $this->reservationGuestName($text);
         if ($guestName === '') {
-            throw new RuntimeException('Airbnb reservation request email has no guest name.');
+            throw new AirbnbInvalidEmailException('Airbnb reservation request email has no guest name.');
         }
 
         return $this->payload(
@@ -156,7 +156,7 @@ class AirbnbEmailParser
         string $listingTitle = '',
     ): array {
         if ($guestName === '') {
-            throw new RuntimeException('Airbnb email has no guest name.');
+            throw new AirbnbInvalidEmailException('Airbnb email has no guest name.');
         }
 
         $listingId = $this->listingId($text);
@@ -236,7 +236,7 @@ class AirbnbEmailParser
     private function guestMessageText(string $text): string
     {
         if (preg_match('/\n\s*Booker\n+(.*?)(?:\n\s*(?:Review inquiry|Reply)\n)/su', $text, $m) !== 1) {
-            throw new RuntimeException('Airbnb guest message email has no message text.');
+            throw new AirbnbInvalidEmailException('Airbnb guest message email has no message text.');
         }
 
         $lines = preg_split('/\n/', trim($m[1])) ?: [];

@@ -1,5 +1,13 @@
 import { isCatalogUnitConfirmed, namedUnitFromDialog } from './scenarios.js';
-import { emptySearchHandoffDue, extractApartmentIdsFromUrl, extractHttpUrls, upcomingClientMoveInDate } from './searchApartment.js';
+import { loadOfferApartments } from './catalog.js';
+import {
+  convertPriceVariants,
+  emptySearchHandoffDue,
+  extractApartmentIdsFromUrl,
+  extractHttpUrls,
+  mergeSearchExcludeIds,
+  upcomingClientMoveInDate,
+} from './searchApartment.js';
 import { apartmentTypeFromRooms, isSharingSearchIntent, roomsFromCatalogType } from './types.js';
 import { clientIntentFlag, clientKbQuestion, clientLanguageSwitch } from './clientIntent.js';
 import olBotConfig from '../config/ol-bot.js';
@@ -125,7 +133,7 @@ export function oobCloseDue(state) {
 export function oobLeaveGate(state) {
   const oob = state.activeScenario === 'out_of_budget' || state.category === 'out_of_budget';
   if (!oob) return null;
-  if (clientIntentFlag(state, 'wantsOperator')) return null;
+  if (clientIntentFlag(state, 'wantsOperator') || clientIntentFlag(state, 'wantsEnd')) return null;
   if (!state.extras?.oobMinQuoted) {
     return {
       ok: false,
@@ -211,7 +219,11 @@ export function oobLeaveGate(state) {
 export function sharingLeaveGate(state, leaveReason = null) {
   void leaveReason;
   if (!state?.extras?.sharingMultiResidentHandoff) return null;
-  if (clientIntentFlag(state, 'wantsOperator') || clientIntentFlag(state, 'wantsBooking')) return null;
+  if (
+    clientIntentFlag(state, 'wantsOperator')
+    || clientIntentFlag(state, 'wantsBooking')
+    || clientIntentFlag(state, 'wantsEnd')
+  ) return null;
   return {
     ok: false,
     blocked: true,
@@ -245,6 +257,7 @@ export function unitFitLeaveGate(state) {
   if (
     clientIntentFlag(state, 'wantsOperator')
     || clientIntentFlag(state, 'wantsBooking')
+    || clientIntentFlag(state, 'wantsEnd')
     || clientIntentFlag(state, 'moreOptions')
     || clientIntentFlag(state, 'offerReject')
   ) {
@@ -430,7 +443,16 @@ export function countMissingCoreQualify(state) {
  * @returns {boolean}
  */
 export async function unansweredQualifyFlexDue(state, userTurns, slotsBefore, slotsAfter, lastBotText = '') {
-  if (lastBotText) await classifyBotReplyForText(state, lastBotText);
+  if (lastBotText) {
+    try {
+      await classifyBotReplyForText(state, lastBotText);
+    } catch (err) {
+      console.error('ol-bot unanswered qualify flex classify failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
+  }
   if (Number(userTurns) < 2) return false;
   const scenario = String(state?.activeScenario || state?.category || '');
   if (['non_target', 'short_term', 'postponed', 'ejari', 'corporate_accommodation'].includes(scenario)) {
@@ -744,11 +766,16 @@ export function repeatedUnansweredQualifyFields(state, text) {
   }
   const lastAsked = new Set(lastAskedMissingQualifyFields(state));
   if (!lastAsked.size) return [];
+  if (qualifyFieldMissing(state, 'move_in')) return [];
+  if (qualifySlotsChanged(state.extras?.slotsBeforeQualifyFlex, state.extras?.slotsAfterHydrate)) {
+    return [];
+  }
   return qualifyFieldsAskedInText(state, t).filter((field) => lastAsked.has(field));
 }
 
 /**
  * Next missing qualify notice that was not asked in the previous bot message.
+ * If every remaining missing field was already asked, returns the first still-missing field.
  *
  * @param {import('./state.js').DialogState} state
  * @returns {Promise<'ask_move_in'|'ask_period'|'ask_type'|'ask_budget'|'continue_known'>}
@@ -769,7 +796,7 @@ export async function nextUnrepeatedQualifyNoticeKey(state) {
   for (const [key, field] of order) {
     if (qualifyFieldMissing(state, field) && !lastAsked.has(field)) return key;
   }
-  return 'continue_known';
+  return preferred;
 }
 
 /**
@@ -866,6 +893,33 @@ export function searchBatchSlightlyAboveBudget(state, runtime) {
 export function replyShowsCatalog(text) {
   const body = String(text || '');
   return /\/tproduct\//i.test(body) || /colife\.(?:hk|ae)\//i.test(body);
+}
+
+/**
+ * True when the reply names a headline or ladder price of an already shown unit.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {string} text
+ * @returns {boolean}
+ */
+function shownCatalogReplyHasPrice(state, text) {
+  const compact = String(text || '').replace(/[\s,]/g, '');
+  const shownIds = new Set(mergeSearchExcludeIds(state || {}));
+  if (!shownIds.size) return false;
+  const portalId = Number(state?.extras?.portalId) || 0;
+  return loadOfferApartments(portalId).some((item) => {
+    const id = Number(item?.apartmentId ?? item?.uid);
+    if (!Number.isFinite(id) || !shownIds.has(id)) return false;
+    const prices = [
+      item.price,
+      item.priceForPeriod,
+      ...convertPriceVariants(item).map((row) => row.price),
+    ];
+    return prices.some((price) => {
+      const n = Math.round(Number(price));
+      return n > 0 && compact.includes(String(n));
+    });
+  });
 }
 
 /**
@@ -1219,6 +1273,20 @@ export async function guardMakeAnswer(state, text, runtime = null) {
   }
 
   if (classifiedBotReplyActs(state, t).selfBook) {
+    const missing = nextMissingQualifyNoticeKey(state);
+    if (
+      missing !== 'continue_known'
+      && !clientIntentFlag(state, 'wantsBooking')
+      && !clientIntentFlag(state, 'wantsOperator')
+    ) {
+      return {
+        ok: false,
+        blocked: true,
+        error: 'bot_self_book',
+        agentInstruction:
+          `Never offer to book or arrange viewings. Ask the next missing qualify field (${missing}).`,
+      };
+    }
     return {
       ok: false,
       blocked: true,
@@ -1267,6 +1335,23 @@ export async function guardMakeAnswer(state, text, runtime = null) {
       error: 'invented_unit_status',
       agentInstruction:
         'Do not say a property is booked unless the client named a unit or catalog link and lookup returned not_found. A listing price is not a unit. Ask for the unit number, listing name, or catalog link.',
+    };
+  }
+
+  if (
+    !namedUnitFromDialog(state)
+    && !state.extras?.lastSearchNotFound
+    && !(state.shownLinks || []).length
+    && !(Array.isArray(runtime?.lastSearchResult?.apartments) && runtime.lastSearchResult.apartments.length)
+    && !(Number(runtime?.lastSearchCount) > 0)
+    && classifiedBotReplyActs(state, t).emptySearchExplain
+  ) {
+    return {
+      ok: false,
+      blocked: true,
+      error: 'invented_unit_status',
+      agentInstruction:
+        'The client did not name a unit or catalog link. Do not say the property was not found. Ask for the unit number, listing name, or catalog link, then the next missing qualify field.',
     };
   }
 
@@ -1411,6 +1496,7 @@ export async function guardMakeAnswer(state, text, runtime = null) {
     && classifiedBotReplyActs(state, t).roomPush
     && !oobSharingAskDue(state)
     && !searchBatchShowsRooms(runtime)
+    && !state.extras?.oobRoomsOffered
   ) {
     return {
       ok: false,
@@ -1550,14 +1636,36 @@ export async function guardMakeAnswer(state, text, runtime = null) {
   ) {
     const asksMoveIn = qualifyFieldsAskedInText(state, t).includes('move_in');
     const handoffNotice = classifiedBotReplyActs(state, t).handoff;
-    const alreadyAskedMoveIn = lastAskedMissingQualifyFields(state).includes('move_in');
-    if (!asksMoveIn && !handoffNotice && !alreadyAskedMoveIn) {
+    if (!asksMoveIn && !handoffNotice) {
       return {
         ok: false,
         blocked: true,
         error: 'move_in_required',
         agentInstruction:
           'Move-in is still missing. Keep any answer to the client knowledge-base question, then ask the exact move-in day before stay length, type, budget, or catalog. A vague month without a day is not a date.',
+      };
+    }
+  }
+
+  if (
+    !(Number(state.period) >= 1)
+    && !state.extras?.tenantIssue
+    && state.category !== 'non_target'
+    && state.activeScenario !== 'non_target'
+    && state.activeScenario !== 'short_term'
+    && !state.extras?.qualifyFlexOffer
+    && !classifiedBotReplyActs(state, t).shortTermNotice
+    && !classifiedBotReplyActs(state, t).postponedNotice
+    && !classifiedBotReplyActs(state, t).goodbye
+  ) {
+    const askedNow = qualifyFieldsAskedInText(state, t);
+    if (askedNow.includes('budget') && !askedNow.includes('period')) {
+      return {
+        ok: false,
+        blocked: true,
+        error: 'period_required',
+        agentInstruction:
+          'Stay length is still missing. Ask how long they plan to stay before budget or catalog. Do not list catalog options in this reply.',
       };
     }
   }
@@ -1622,7 +1730,6 @@ export async function guardMakeAnswer(state, text, runtime = null) {
   if (
     !state.extras?.qualifyFlexOffer
     && !/\/tproduct\//i.test(t)
-    && !classifiedBotReplyActs(state, t).shortTermNotice
     && !classifiedBotReplyActs(state, t).postponedNotice
     && !classifiedBotReplyActs(state, t).goodbye
     && qualifyFieldsAskedInText(state, t).length > 2
@@ -1680,6 +1787,34 @@ export async function guardMakeAnswer(state, text, runtime = null) {
 
   if (oobGapMentioned) {
     state.extras.oobGapTold = true;
+  }
+
+  if (
+    (state.shownLinks || []).length
+    && !searchJustRan
+    && replyShowsCatalog(t)
+  ) {
+    return {
+      ok: false,
+      blocked: true,
+      error: 'catalog_repeat',
+      agentInstruction:
+        'Catalog options are already shown. Answer the client question about those options, including price, sharing, or availability. Do not list the same catalog links again unless a new search ran this turn.',
+    };
+  }
+
+  if (
+    state.extras?.shownCatalogPriceAskedThisTurn
+    && (state.shownLinks || []).length
+    && !shownCatalogReplyHasPrice(state, t)
+  ) {
+    return {
+      ok: false,
+      blocked: true,
+      error: 'shown_catalog_price_required',
+      agentInstruction:
+        'The client asked about a shown price or restated the saved budget. Answer with the prices of the already shown options and the saved budget. Do not search again and do not repeat the same catalog links.',
+    };
   }
 
   return { ok: true, text: t };

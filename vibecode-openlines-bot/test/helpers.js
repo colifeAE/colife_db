@@ -91,7 +91,7 @@ export function botReplyActsTestStandIn(text) {
   const wait = /one moment|please wait|подождите|секунд[уы]|минутк|одну\s+минуту|момент|hang on|one sec|сейчас (посмотрю|найду|проверю)/i.test(t);
   return {
     wait_only: wait && t.length < 120 && !/https?:\/\//i.test(t),
-    self_book: /(?:would you like me to|shall i|can i|let me|i('?ll| will| can)|we can)\s+(?:proceed with (?:the )?book|book(?:ing)?|arrange (?:the )?(?:book|view)|handle (?:the )?book)|proceed with the booking for you/i.test(t),
+    self_book: /(?:would you like me to|shall i|can i|let me|i('?ll| will| can)|we can)\s+(?:proceed with (?:the )?book|book(?:ing)?|arrange (?:the )?(?:book|view)|handle (?:the )?book)|proceed with the booking for you|manager.{0,48}(?:viewing|which day)|which day.{0,48}viewing/i.test(t),
     goodbye: /хорошего дня|всего доброго|до свидания|спасибо за обращение|have a (great|nice|good) day|thank you for (reaching|contacting|your interest)|goodbye|多謝/i.test(t),
     area_ask: /(?:what|which)\s+(?:area|district)|preferred area|какой\s+район|в каком районе|which district/i.test(t),
     short_term_notice: /minimum\s+stay|минимальн\p{L}*\s+срок|30\s*days or longer|最短租期/iu.test(t),
@@ -109,7 +109,7 @@ export function botReplyActsTestStandIn(text) {
     handoff: /передаю вас|connect(?:ing)? you|специалист|оператор|перевед|specialist|operator/i.test(t)
       && !/manager will confirm|менеджер (?:уточн|подтверд)/i.test(t),
     room_push: /\bshared\s+apartment\b|\bsharing\b|\bsingle\s*room\b|\bensuite\b|room in a (?:shared|coliving)|комнат/i.test(t),
-    unit_unavailable: /already booked|is (?:already )?booked|забронирован|unit .{0,40}(?:booked|unavailable)/i.test(t),
+    unit_unavailable: /already booked|is (?:already )?booked|забронирован|unit .{0,40}(?:booked|unavailable)|couldn'?t find that specific property|could not find that specific property/i.test(t),
     offers_catalog: /\/tproduct\/|here are options|here(?:'s| is) (?:a |an |one )?option|found (?:a |an )?(?:studio|apartment|unit)/i.test(t),
     showed_catalog: /\/tproduct\/|here are options|based on what you already shared/i.test(t),
     flex_ask: /increase|raise|higher budget|adjust your budget|увелич|поднять бюджет/i.test(t)
@@ -150,9 +150,10 @@ export function installAskedQualifyFieldsTestHook() {
  */
 export function expectedMoveInDdMm(day, month1to12) {
   const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   let y = now.getFullYear();
   const target = new Date(y, month1to12 - 1, day);
-  if (target < now) y += 1;
+  if (target < today) y += 1;
   return `${String(day).padStart(2, '0')}-${String(month1to12).padStart(2, '0')}-${y}`;
 }
 
@@ -165,10 +166,11 @@ export function expectedMoveInDdMm(day, month1to12) {
  */
 export function expectedDaysUntil(day, month1to12) {
   const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   let y = now.getFullYear();
   const target = new Date(y, month1to12 - 1, day);
-  if (target < now) target.setFullYear(y + 1);
-  return Math.ceil((target.getTime() - now.getTime()) / 86400000);
+  if (target < today) target.setFullYear(y + 1);
+  return Math.round((target.getTime() - today.getTime()) / 86400000);
 }
 
 /**

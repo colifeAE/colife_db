@@ -22,6 +22,7 @@ import {
   oobRejectLadderDue,
   nextOobRejectLadderSteps,
   catalogAvailableFromDate,
+  catalogAvailableFromLabel,
   catalogSearchLimit,
   catalogMoveInMissKind,
   unitFitsMoveIn,
@@ -459,12 +460,12 @@ test('by end of named month is the last day of that month', () => {
 });
 
 test('stay range uses the start date as move-in', () => {
-  const range = 'We are planning to be in HK from 26th of Dec to Jan 4th';
-  assert.equal(extractDaysToCheckin(range), expectedDaysUntil(26, 12));
-  assert.equal(extractDaysToCheckin('from 26th of Dec to Jan 4th'), expectedDaysUntil(26, 12));
-  assert.equal(extractDaysToCheckin('from Dec 26th to Jan 4th'), expectedDaysUntil(26, 12));
+  const range = 'We are planning to be in HK from 28th of Dec to Jan 6th';
+  assert.equal(extractDaysToCheckin(range), expectedDaysUntil(28, 12));
+  assert.equal(extractDaysToCheckin('from 28th of Dec to Jan 6th'), expectedDaysUntil(28, 12));
+  assert.equal(extractDaysToCheckin('from Dec 28th to Jan 6th'), expectedDaysUntil(28, 12));
   assert.ok(extractPeriodFromDateRange(range) > 0 && extractPeriodFromDateRange(range) < 1);
-  assert.equal(extractSearchArgs(range).days_to_checkin, expectedDaysUntil(26, 12));
+  assert.equal(extractSearchArgs(range).days_to_checkin, expectedDaysUntil(28, 12));
   assert.equal(extractSearchArgs(range).period, extractPeriodFromDateRange(range));
   assert.equal(extractPeriodFromDateRange('from 26th of December to 26th of January'), 1);
 });
@@ -563,6 +564,12 @@ test('HK 72.1 five months is 3-5 band, not 6-12 promo', () => {
   assert.notEqual(getPriceToCheck(ladder, 5), 8720);
 });
 
+test('catalog availableFrom label drops a leading From for client quotes', () => {
+  assert.equal(catalogAvailableFromLabel('From 7 January'), '7 January');
+  assert.equal(catalogAvailableFromLabel('November'), 'November');
+  assert.equal(catalogAvailableFromLabel('Immediately'), 'Immediately');
+});
+
 test('badge availableFrom dates parse for move-in fit', () => {
   assert.ok(parseIsoDate('From 7 January'));
   assert.ok(parseIsoDate('Now'));
@@ -585,7 +592,7 @@ test('badge availableFrom dates parse for move-in fit', () => {
   const inWindow = new Date();
   inWindow.setDate(inWindow.getDate() + 5);
   const inWindowDd = `${String(inWindow.getDate()).padStart(2, '0')}-${String(inWindow.getMonth() + 1).padStart(2, '0')}-${inWindow.getFullYear()}`;
-  const pastFrom = unitFitsMoveIn('From 10 December', inWindowDd);
+  const pastFrom = unitFitsMoveIn('From 28 December', inWindowDd);
   assert.equal(pastFrom.known, true);
   assert.equal(pastFrom.fits, true);
   const till = parseIsoDate('Till 21 December');
@@ -770,15 +777,28 @@ test('classify_budget_target target vs out_of_budget', () => {
   assert.equal(needPeriod.category, undefined);
   assert.match(needPeriod.agentInstruction, /Stay length|period/i);
 
-  const oob = classifyBudgetTarget(
+  const oobWithoutPeriod = classifyBudgetTarget(
     { area: ['JVC'], types: [0], price: 1000, days_to_checkin: 10, exclude_ids: [] },
+    sample,
+  );
+  assert.equal(oobWithoutPeriod.category, undefined);
+  assert.match(oobWithoutPeriod.agentInstruction, /Stay length|period/i);
+
+  const oob = classifyBudgetTarget(
+    { area: ['JVC'], types: [0], price: 1000, days_to_checkin: 10, period: 1, exclude_ids: [] },
     sample,
   );
   assert.equal(oob.category, 'out_of_budget');
 
+  const urgentOobWithoutPeriod = classifyBudgetTarget(
+    { price: 4000, days_to_checkin: 0, exclude_ids: [] },
+    sample,
+  );
+  assert.equal(urgentOobWithoutPeriod.category, undefined);
+
   // Today/tomorrow: OOB when budget is below absolute catalog min (no flex).
   const urgentOob = classifyBudgetTarget(
-    { price: 4000, days_to_checkin: 0, exclude_ids: [] },
+    { price: 4000, days_to_checkin: 0, period: 1, exclude_ids: [] },
     sample,
   );
   assert.equal(urgentOob.category, 'out_of_budget');
@@ -1064,6 +1084,10 @@ test('empty-search probe asks earlier move-in when budget cannot help', () => {
   assert.match(
     emptySearchProbeSafetyText(probe, 'en', 'HKD'),
     new RegExp(`move-in ${probe.moveIn.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`),
+  );
+  assert.match(
+    emptySearchProbeSafetyText(probe, 'yue', 'HKD'),
+    new RegExp(`入住。呢個日期得唔得|${probe.moveIn.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`),
   );
 });
 

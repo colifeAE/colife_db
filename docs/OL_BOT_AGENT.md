@@ -65,7 +65,7 @@
 Приоритет входящего: сначала тип автора, потом любой разбор текста. Пустое сообщение, файл, заглушка или Wazzup-похожий текст сотрудника всё равно дают `staff_message`.
 
 1. Обрабатывается только `ONIMBOTV2MESSAGEADD`. Сообщения самого бота пропускаются.
-2. Сотрудник портала: бот молча уходит (`staff_message`). Автор = `message.authorId`. Решение по API, не по тексту. Если сотрудник забрал диалог без сообщения, poll смотрит `sessions/search`: когда `operatorId` уже не id этого бота, бот уходит (`staff_pickup`) и сессию сотруднику не отбирает.
+2. Сотрудник портала: бот молча переводит сессию на автора сообщения (`POST /bots/:botId/openlines/session/transfer`, `userId` = `message.authorId`, `leave=true`) и уходит (`staff_message`). В очередь свободных операторов такой диалог не отдаётся. Если `operatorId` уже этот сотрудник, повторный перевод не делается. Автор = `message.authorId`. Решение по API, не по тексту. Если сотрудник забрал диалог без сообщения, poll смотрит `sessions/search`: когда `operatorId` уже не id этого бота, бот уходит (`staff_pickup`) и сессию сотруднику не отбирает.
 
    - `data.user`, если флаги однозначны и id совпадает;
    - иначе участники `/chats/:dialogId/users`;
@@ -105,10 +105,10 @@
 2. Из первых 60 строк `ol_bot_messages` этого чата (`ORDER BY id ASC LIMIT 60`): transcript, `filters` каждого хода (дата, бюджет, срок, тип, район). Прошедшая дата не восстанавливается. Если сообщений больше 60, хвост в restore не попадает; transcript затем обрезается до 40.
 3. Показанные ссылки каталога собираются из текста бота.
 4. Язык — из транскрипта, если ещё пуст.
-5. Флаги notice: short_term / postponed по тексту бота; `qualify_flex_offer` по `safety_tag`; счётчик attachment по tag.
+5. Флаги notice: short_term / postponed по `filters` и `safety_tag` хода; `qualify_flex_offer` по `safety_tag`; счётчик attachment по tag.
 6. `introduced=true`, `statusConnected=true`.
 
-Затем `hydrateStateFromTranscript` заново прогоняет пользовательские реплики только для маршрутизации сценария, согласия на 30 дней и postponed yes/no. Дату, бюджет, срок, тип, район и жильцов из regex транскрипта больше не ставит: они уже подняты из `filters` хода.
+Затем `hydrateStateFromTranscript` заново прогоняет пользовательские реплики только для маршрутизации сценария по уже сохранённым слотам и флагам из `filters`. Согласие на 30 дней и postponed yes/no restore берёт из `filters`, не из списка фраз транскрипта. Дату, бюджет, срок, тип, район и жильцов из regex транскрипта больше не ставит.
 
 ---
 
@@ -131,25 +131,25 @@
 4. Робот-шаблон без свободного текста: тихий ход, lookup юнита, клиенту не отвечают. Этот путь раньше qualify stall и упоминания фото.
 5. Язык `en|ru|yue`. Текущая реплика с буквами переключает язык. Явная просьба тоже. CJK → `yue`. Ответ на `yue` должен быть кантонским на традиционных иероглифах: `您`, упрощённый китайский и хангыль дают `language_mismatch`. Сообщение без букв и реплика только из даты, месяца или чисел язык не меняют.
 6. Номер юнита / tproduct → lookup каталога до квалификации. Hit нормализует номер из каталога; miss → `not_found`, юнит всё равно in focus.
-7. Qualify extract: один вызов модели `extractClientQualify` по текущей реплике, предыдущему сообщению бота и флагу 30-day notice. Дата, бюджет, срок, тип, район, жильцы, lead_intent, short_term_accept, `kb_question`. Код проверяет каждое поле и пишет только подтверждённое. Если extract вернул `kb_question`, второй вызов модели подтверждает, что реплика действительно спрашивает, можно ли жить долго, про WhatsApp или про скидку; вопрос про ванную, удобство, минимальный или короткий срок флаг снимает. Если extract вернул `all_options`, второй вызов подтверждает просьбу показать все объявления; «я всё посмотрю» флаг снимает. Hydrate эти слоты из regex не ставит. Сохраняется только день сегодня или позже. Календарный stay window короче 30 дней даёт срок меньше 1. Перед answer guard отдельный вызов модели классифицирует, какие qualify-поля спрашивает реплика бота и закрыла ли она `long_stay` / WhatsApp / скидку.
-8. Hydrate: сценарий по уже сохранённым слотам и `lead_intent`. `change area` остаётся командой сброса района.
+7. Qualify extract: один вызов модели `extractClientQualify` по текущей реплике, предыдущему сообщению бота и флагу 30-day notice. Дата, бюджет, срок, тип, район, жильцы, lead_intent, short_term_accept, `kb_question`. Код проверяет каждое поле и пишет только подтверждённое. Если extract вернул `kb_question`, второй вызов модели подтверждает, что реплика действительно спрашивает, можно ли жить долго, про WhatsApp или про скидку; вопрос про ванную, удобство, минимальный или короткий срок флаг снимает. Если extract вернул `all_options`, второй вызов подтверждает просьбу показать все объявления; «я всё посмотрю» флаг снимает. Если extract вернул `more_options`, второй вызов подтверждает просьбу следующей пачки; вопрос, есть ли варианты в сохранённом бюджете, флаг снимает. Если extract вернул `wants_booking`, второй вызов подтверждает бронь или просмотр; интерес к юниту, «I want unit 42.2» с датой заезда и цитата support-текста с просьбой просмотра флаг снимают. Если extract вернул `wants_operator`, второй вызов подтверждает просьбу человека; вопрос про юнит флаг снимает. Если extract вернул `wants_end`, второй вызов подтверждает закрытие разговора; «I will have a look first thanks» флаг снимает. Если extract вернул `lead_intent=tenant`, второй вызов подтверждает, что пишет текущий жилец; цитата чужого support-текста ставит rental. Если extract вернул `offer_reject`, второй вызов подтверждает отказ от показанных вариантов; вопрос про цену флаг снимает. Если extract вернул `sharing_accept`, второй вызов подтверждает согласие на комнату; вопрос про ванную флаг снимает. Если extract вернул `affirmative`, `negative`, `flex_accept`, `flex_reject`, `offer_reject_reason` или `short_term_accept`, второй вызов подтверждает этот флаг. Если `lead_intent` recruiting, corporate или non_target, второй вызов подтверждает этот intent; иначе ставит rental. Если extract вернул `housing_room` или types 10/11, второй вызов подтверждает, что клиент хочет комнату; вопрос «Is it shared room?» тип room не ставит. Если extract вернул `whole_apartment`, второй вызов подтверждает, что клиент хочет целую квартиру; вопрос «private options within 10k?» слот не ставит. Истинные `qualify_refusal`, `greeting_only`, `image_mention` и `area_flexible` тоже проходят второй confirm. Hydrate эти слоты из regex не ставит. Сохраняется только день сегодня или позже. Календарный stay window короче 30 дней даёт срок меньше 1. Перед answer guard отдельный вызов модели классифицирует, какие qualify-поля спрашивает реплика бота и закрыла ли она `long_stay` / WhatsApp / скидку.
+8. Hydrate: сценарий по уже сохранённым слотам, `lead_intent` и флагам текущего extract. `area_flexible` сбрасывает район. Postponed yes/no, отказ от 30 дней, offer reject, flex и OOB sharing читают `affirmative` / `negative` / `offer_reject` / `flex_accept` / `flex_reject` / `sharing_accept`.
 9. Qualify stall: если после hydrate по-прежнему не хватает трёх core-полей, этот ход ничего не добавил и нет полезной ссылки/юнита, а бот уже говорил или клиент прислал чужие ссылки — счётчик растёт. Три таких хода подряд и снова три недостающих поля → `qualify_stall` + handoff.
 10. Упоминание фото без файла в событии → `notices#attachment`.
 11. Просьба человека или бронь/просмотр → handoff + leave.
-12. Жилец / поломка / продление / выселение / переселение → `notices#tenant` + leave. На HK текст направляет в приложение поддержки, специалиста в sales-чат не подключает. Вакансия на HK → `notices#recruiting` + goodbye + leave.
+12. Жилец / поломка / продление / выселение / переселение → `notices#tenant` + leave. Tenant только когда этот клиент пишет про своё проживание; цитата чужого support-текста или просьба просмотра остаются rental. На HK текст направляет в приложение поддержки, специалиста в sales-чат не подключает. Вакансия на HK → `notices#recruiting` + goodbye + leave.
 13. Срок < 30 дней, notice ещё не слали → `notices#short_term`.
 14. Юнит не найден и заезд позже postponed → «юнит недоступен» + postponed notice.
 15. Postponed, notice ещё не слали → сначала `qualify_lead(postponed)` и `set_move_in_date`, затем `notices#postponed`.
 16. Postponed, клиент отказался заехать раньше → `notices#postponed_goodbye` + handoff.
 17. Первый ход: голое `hi` без слотов → полный greeting и стоп. Иначе intro greeting, ход продолжается.
-18. Unanswered qualify flex: дата уже есть, ход ≥ 2, клиент не заполнил спрошенные поля → до 3 вариантов и вопрос, подходят ли заезд/цена/срок. Без даты каталог этим путём не уходит. Если прошлое сообщение бота уже спросило ещё пустое qualify-поле, следующий ответ это поле повторно не спрашивает: берётся другое ещё пустое поле, которое в прошлом ходе не спрашивали. Спрошенные поля классифицирует модель по тексту бота на любом языке; код сравнивает прошлый и текущий ответы и не опирается на список формулировок. Не срабатывает для `non_target` / `short_term` / `postponed` / `corporate_accommodation` и при unit in focus. Смена уже сохранённого бюджета или района при той же дате/сроке/типе снова показывает подборку только если предыдущий ответ бота уже показал варианты. Заполненный срок, тип, дата или жильцы снимают уже показанную подборку и продолжают диалог. Если последний вопрос бота был про номер юнита или ссылку, подборка не запускается. Запрос more options после показанной подборки не закрывает чат и сразу показывает следующую пачку. Если в пачке часть цен выше бюджета, ответ открывается подписью про часть вариантов выше бюджета. Согласие или повторный пустой ответ → handoff. Отказ → обычный offer feedback. Явный отказ назвать поле (`не знаю` / `I don't know`) → handoff без гибкой подборки.
+18. Unanswered qualify flex: дата уже есть, ход ≥ 2, клиент не заполнил спрошенные поля → до 3 вариантов и вопрос, подходят ли заезд/цена/срок. Без даты каталог этим путём не уходит. Если прошлое сообщение бота уже спросило ещё пустое qualify-поле, следующий ответ это поле повторно не спрашивает, кроме даты заезда: пока точный день пуст, дату можно спросить снова. Берётся другое ещё пустое поле, которое в прошлом ходе не спрашивали, только после сохранённой даты. Спрошенные поля классифицирует модель по тексту бота на любом языке; код сравнивает прошлый и текущий ответы и не опирается на список формулировок. `asked_fields: false` считается пустым массивом и ход не роняет. Не срабатывает для `non_target` / `short_term` / `postponed` / `corporate_accommodation` и при unit in focus. Смена уже сохранённого бюджета или района при той же дате/сроке/типе снова показывает подборку только если предыдущий ответ бота уже показал варианты. Заполненный срок, тип, дата или жильцы снимают уже показанную подборку и продолжают диалог. Если последний вопрос бота был про номер юнита или ссылку, подборка не запускается. Запрос more options после показанной подборки не закрывает чат и сразу показывает следующую пачку. Если в пачке часть цен выше бюджета, ответ открывается подписью про часть вариантов выше бюджета. Согласие или повторный пустой ответ → handoff. Отказ → обычный offer feedback. Явный отказ назвать поле (`не знаю` / `I don't know`) → handoff без гибкой подборки.
 19. Corporate / recruiting / non_target intent из extract `lead_intent` → hydrate включает `corporate_accommodation` или `non_target`. Уже начатый rental-диалог код не переводит в `non_target` из‑за вопроса про WhatsApp или другой канал. `urgent_move_in` только если ключ есть в `scenario_keys`.
 
 ---
 
 ## 9. Дата заезда
 
-Extract (`lib/qualifyExtract.js`) — один completion, temperature 0. Вход: текущая реплика, `TODAY`, ранее сохранённый день, короткий system prompt и few-shot. Полный транскрипт не отдаётся. Ответ: JSON с `move_in_date`, `budget`, `budget_currency`, `unlimited_budget`, `listing_price`, `period_months`, `types`, `housing_both`, `housing_room`, `whole_apartment`, `area`, `residents`, `guests`, `lead_intent`, `short_term_accept` и intent-флагами, включая `kb_question`. Парсер берёт последний JSON-объект. Если `kb_question` не пустой, runtime делает второй completion `confirmClientKbQuestion` и оставляет флаг только при совпадении. Если `all_options` истинный, runtime делает `confirmClientAllOptions` и снимает флаг, если клиент не просил показать все объявления. Правила даты ниже по-прежнему живут в `lib/moveInExtract.js`. Слэш-даты и окна early/mid/late код ставит сам; иначе остаётся календарный день модели.
+Extract (`lib/qualifyExtract.js`) — один completion, temperature 0. Вход: текущая реплика, `TODAY`, ранее сохранённый день, короткий system prompt и few-shot. Полный транскрипт не отдаётся. Ответ: JSON с `move_in_date`, `budget`, `budget_currency`, `unlimited_budget`, `listing_price`, `period_months`, `types`, `housing_both`, `housing_room`, `whole_apartment`, `area`, `residents`, `guests`, `lead_intent`, `short_term_accept` и intent-флагами, включая `kb_question`. Парсер берёт последний JSON-объект. Если `kb_question` не пустой, runtime делает второй completion `confirmClientKbQuestion` и оставляет флаг только при совпадении. Если `all_options` истинный, runtime делает `confirmClientAllOptions` и снимает флаг, если клиент не просил показать все объявления. Если `more_options` истинный, runtime делает `confirmClientMoreOptions` и снимает флаг, если клиент не просил следующую пачку. Если `wants_booking` истинный, runtime делает `confirmClientWantsBooking` и снимает флаг, если клиент только назвал юнит, попросил информацию или процитировал support-текст с просьбой просмотра. Если `wants_operator` истинный, runtime делает `confirmClientWantsOperator` и снимает флаг без просьбы человека. Если extract вернул `wants_end`, runtime делает `confirmClientWantsEnd` и снимает флаг на «look first». Если `lead_intent=tenant`, runtime делает `confirmClientTenantIntent` и при отказе ставит rental. Если extract вернул `offer_reject`, runtime делает `confirmClientOfferReject` и снимает флаг на вопросе про цену. Если `sharing_accept` истинный, runtime делает `confirmClientSharingAccept` и снимает флаг на вопросе про ванную. Истинные `affirmative`, `negative`, `flex_accept`, `flex_reject`, `offer_reject_reason` и `short_term_accept` тоже проходят второй confirm. `lead_intent` recruiting / corporate / non_target проходит `confirmClientLeadIntent`. `housing_room` и types 10/11 проходят `confirmClientHousingRoom`. `whole_apartment` проходит `confirmClientWholeApartment`. Истинные `qualify_refusal`, `greeting_only`, `image_mention` и `area_flexible` тоже проходят второй confirm. Правила даты ниже по-прежнему живут в `lib/moveInExtract.js`. Слэш-даты и окна early/mid/late код ставит сам; иначе остаётся календарный день модели.
 
 После ответа модели:
 
@@ -185,9 +185,9 @@ Hydrate сам ставит сценарий:
 - срок < 30 дней → `short_term`;
 - комната / Single / Ensuite → `sharing`;
 - заезд сегодня/завтра → urgent;
-- бюджет ниже минимума или на дату нет вариантов в бюджете → `out_of_budget`.
+- бюджет ниже минимума или на дату нет вариантов в бюджете → `out_of_budget`, только если срок уже сохранён.
 
-Unit in focus блокирует sharing / private / postponed. «Apartment and room too» тип в room не сворачивает. Два и более жильца: поиск и catalog min от 14000 HKD, Single room не отбрасывается по типу. `around April` без дня модель должна вернуть null. `一年以上` и `long-term` без более короткого срока модель возвращает как 12 месяцев. Поиск и `get_min_price` без сохранённого срока не запускаются. Цену объявления extract возвращает как `listing_price`; runtime проверяет каталог по этой сумме и не пишет её в бюджет.
+Unit in focus блокирует sharing / private / postponed. «Apartment and room too» тип в room не сворачивает. Два и более жильца: поиск и catalog min от 14000 HKD, Single room не отбрасывается по типу. `around April` без дня модель должна вернуть null. `一年以上` и `long-term` без более короткого срока модель возвращает как 12 месяцев. Поиск и `get_min_price` без сохранённого срока не запускаются и модели до срока не выдаются. Цену объявления extract возвращает как `listing_price`; runtime проверяет каталог по этой сумме и не пишет её в бюджет. Если сумма совпадает с уже сохранённым бюджетом, listing lookup не запускается. После уже показанного каталога listing lookup тоже не запускается, и вопрос про показанную цену сохранённый бюджет не переписывает. Повтор месячной суммы клиента — бюджет, не `listing_price`. `wants_end` закрывает чат `notices#goodbye` без handoff оператору. Подпись объявления (`Christmas` + immediate availability) дату клиента не ставит. Путь attachment возвращает ранее сохранённый заезд и дату из подписи файла не оставляет. Вопрос про shared living room после квартирного оффера тип в room не переводит.
 
 Согласие на 30 дней extract возвращает `short_term_accept`; код снимает `short_term` и ставит `period=1`. Комната после согласия → `sharing`.
 
@@ -209,6 +209,7 @@ Scope tools:
 - сценарий → `scenario:{name}`
 - робот-ход → `skill:robot_message`
 - всегда добавляются `activate_scenario`, `make_answer`, `redirect_to_operator`
+- после `activate_scenario` tools в том же ходе перечитываются из scope нового сценария
 
 Если чат уже connected, schema `set_wikibot_in_chat_status` оставляет только `disconnected`.
 
@@ -216,19 +217,19 @@ Scope tools:
 
 | Tool | Код |
 |------|-----|
-| `search_apartments` | Локальный поиск. Нужны дата + бюджет + срок + тип. Дату, бюджет, срок, тип и район берёт только из Dialog state и не пишет tool-args модели. Карточка отдаёт `unitNumber`, ссылку, цену, `availableFrom` и `text` |
-| `get_min_price` | Минимум по сохранённым типу / сроку / дате. Без сохранённой даты не вызывается. Tool `types` / `period` минимум не подменяют |
-| `get_apartment_by_unit_number` | Карточка, лестница, availableFrom. Lookup только exact uid / unit / sku. Берёт юнит или ссылку из реплик клиента, не tool-arg модели. Цена объявления не юнит |
+| `search_apartments` | Локальный поиск. Нужны дата + бюджет + срок + тип. Дату, бюджет, срок, тип и район берёт только из Dialog state и не пишет tool-args модели. Карточка отдаёт `unitNumber`, ссылку, цену, `availableFrom` и `text`. После показанных ссылок повторный поиск только при more/all, отказе, flex или empty-search |
+| `get_min_price` | Минимум по сохранённым типу / сроку / дате. Без сохранённой даты или срока не вызывается. Tool `types` / `period` минимум не подменяют |
+| `get_apartment_by_unit_number` | Карточка, лестница, availableFrom. Lookup только exact uid / unit / sku. Берёт юнит или ссылку из реплик клиента, не tool-arg модели. Пока юнит или ссылка каталога не названы, tool модели не выдаётся. Цена объявления и чужая ссылка вроде Instagram не юнит. Без названного юнита нельзя говорить, что объект не найден; после поиска с вариантами фраза, что запрошенный тип не входит в бюджет, допустима |
 | `classify_budget_target` | Считает target / out_of_budget по сохранённым бюджету / типу / району / сроку / дате и каталогу без exclude показанных. Tool budget/price/types не подменяют слоты. Окно — дни до postponed−1, не фиксированные 60. `unlimitedBudget=99999`. Supertarget возможен при заезде сегодня/завтра. Floor смотрит availability на дату клиента |
 | `qualify_lead` | Категория + запись UF. Бюджет, срок, дату, тип и район берёт из Dialog state, не из tool. Код может перебить модель: нет даты/бюджета/срока → target не ставится; вакансия → non_target |
 | `set_move_in_date` | Запись сохранённой даты |
 | `set_wikibot_in_chat_status` | connected / disconnected |
 | `leave_chat` | Leave snapshot + выход |
-| `activate_scenario` | Смена сценария, в этот же ход подмешивается текст сценария |
+| `activate_scenario` | Смена сценария: в этот же ход подмешивается текст сценария и tools из `ol_bot_scope_tools` нового scope |
 | `make_answer` | Клиентский текст через guard |
 | `redirect_to_operator` | Terminal B |
 
-Если фильтры собраны, а модель не искала, runtime сам вызывает `search_apartments` (`forceCatalogSearchIfNeeded`). Повторный поиск форсируется после flex, смены района, `more`/`all`. Если поиск пуст, runtime сам продолжает `search_apartments` в том же ходе с следующим изменённым фильтром.
+Если фильтры собраны, а модель не искала, runtime сам вызывает `search_apartments` (`forceCatalogSearchIfNeeded`), только когда этот tool есть в текущем `ol_bot_scope_tools`. Повторный поиск форсируется после flex, смены района, `more`/`all`. Если поиск пуст, runtime сам продолжает `search_apartments` в том же ходе с следующим изменённым фильтром.
 
 Ошибка API после двух попыток → `notices#fallback` + handoff.
 
@@ -281,7 +282,7 @@ Fit: `availableFrom <= moveIn <= maxMoveIn`. Если объект свобод�
 3. Иначе probe по каталогу: срок → дата → бюджет → тип (район только если клиент его назвал и он уже пуст). Если изменение уже дало ≥1 вариант, search сразу возвращает эти объекты. Клиенту обязательно пишется подпись про другой срок / дату / тип, цена и описание, «как вам такой вариант?». Слоты клиента не переписываются, пока он не согласится. Следующие пачки держат предложенный фильтр. Отказ от предложенного срока/даты/типа снимает этот flex, не спрашивает «что не подходит?» и показывает следующую доказанную альтернативу.
 4. Второй пустой поиск подряд, если ни одно изменение не открыло выдачу → один close + менеджер.
 
-Unanswered qualify flex ищет с сохранённой датой, без обязательных бюджета/срока/типа, до 3 вариантов.
+Unanswered qualify flex ищет с сохранённой датой, без обязательных бюджета/срока/типа, до 3 вариантов. Если пачка пустая, runtime сначала пробует empty-search probe, затем спрашивает следующее недостающее qualify-поле. Handoff `qualify_flex_empty` только когда квалификация закрыта и probe пустой.
 
 ---
 
@@ -289,7 +290,7 @@ Unanswered qualify flex ищет с сохранённой датой, без о
 
 Номер / tproduct / found блокируют auto-route в postponed/sharing/private. Leave только при просьбе человека или подтверждении просмотра/брони.
 
-Found: бот продаёт этот юнит, цены и availableFrom только из каталога / quote. Несколько ступеней — перечислить все; при известном сроке — только эту ступень.
+Found: бот продаёт этот юнит, цены и availableFrom только из каталога / quote. Несколько ступеней — перечислить все; при известном сроке — только эту ступень. В quote и в карточке поиска для модели ведущий `From` снимается, каталожный разбор даты по-прежнему читает сырое `From 7 January`.
 
 Дата раньше availableFrom или позже maxMoveIn → `notices#unit_fit`, один вопрос сменить дату или подобрать другое.
 
@@ -323,7 +324,7 @@ Guard режет, среди прочего:
 - oob без цифр минимума и разрыва, кроме sharing/`single_room`/`ensuite_room` и уже показанных вариантов;
 - пустой поиск без причины / без proven flex / повтор той же отбивки.
 
-Пустой ответ модели: runtime шлёт страховочный notice (tenant, short_term, postponed, unit quote/fit, proven flex, следующий qualify-вопрос, greeting). Если plain-ответ модели отброшен guard, runtime один раз повторяет ход с причиной блока. Handoff из пустоты — только если leave-гейт уже открыт. Служебный текст `Catalog minimum is …` клиенту не уходит.
+Пустой ответ модели: runtime шлёт страховочный notice (tenant, short_term, postponed, unit quote/fit, proven flex, следующий qualify-вопрос, greeting). Ключ `continue_known` клиенту не уходит. Если квалификация ещё не закрыта, safety спрашивает первое недостающее поле даже если прошлый ход его уже спрашивал. Если квалификация закрыта, safety сама вызывает `get_min_price` при out of budget, ищет каталог и отдаёт варианты либо empty-search close. Если каталог уже показан и клиент назвал цену, повторил сохранённый бюджет или прислал `??`, пустой ход коротко повторяет цену уже показанных юнитов и бюджет. Этот recap идёт раньше вопроса, что не подходит. Вопрос про ванную или удобства без цены не подменяется этим recap: если пачка из одних комнат, уходят факты sharing, иначе уточнение по уже показанным вариантам. Факты sharing уходят только если в показанной пачке одни комнаты, без новой выдачи ссылок. После показа каталога такой вопрос не запускает `get_min_price` и `search_apartments`. Пачка из трёх qualify-полей блокируется и когда реплика ещё называет минимальный срок 30 дней. Отказ без причины по-прежнему спрашивает, что не подходит. Guard `catalog_repeat` режет повтор той же выдачи ссылок без нового поиска в этом ходе. Ответ про ванную или удобства уже показанных вариантов без ссылок этим guard не режется. Фраза out of budget, что запрошенный тип не входит в бюджет, после поиска с вариантами не считается выдуманным `not found`. Если клиент закрыл только часть ранее спрошенных qualify-полей, оставшееся поле можно спросить снова. `get_min_price` в одном ходе повторно не считается. Если plain-ответ модели отброшен guard, runtime один раз повторяет ход с причиной блока. После трёх подряд заблокированных `make_answer` цикл tools останавливается. Handoff из пустоты — только если leave-гейт уже открыт. Служебный текст `Catalog minimum is …` клиенту не уходит.
 
 ---
 
@@ -335,7 +336,7 @@ Guard режет, среди прочего:
 2. Out of budget ladder: сразу показать ближайшие варианты каталога даже выше бюджета и спросить, подходит ли цена. Не спрашивать повышение бюджета, пока клиент не увидел вариант. Дальше: другие районы без вопроса про район → другой срок → типы вниз до studio. Отказ после первой пачки продолжает эту лестницу, включая другую дату заезда, а не следующую более дорогую пачку того же типа. Показ студии закрывает лестницу, даже если сохранённый тип клиента ещё 3BR. Если комнаты в бюджете уже показаны в первой пачке, повторный вопрос про коливинг не задаётся. Если комнаты ещё не показаны и бюджет строго ниже общего минимума каталога — один вопрос про комнату в коливинге. Если бюджет не ниже минимума — один close и handoff. Leave до конца лестницы запрещён, кроме просьбы человека.
 3. Sharing: те же правила поиска/leave, что у квартир. Если жильцов двое и больше — пол 14000 HKD, Single room остаётся при подходящей цене; после показа опций бот говорит, что менеджер уточнит доступность для этого числа людей, и спрашивает выбор; leave только на просмотр, бронь или просьбу человека. Фраза про менеджера в оффере не проходит как handoff-notice.
 4. `non_target` без goodbye — сначала goodbye.
-5. Поиск: нельзя сдаться до первого search; после показанных опций при отказе сначала спросить, что не так; после ответа искать дальше; если пустой поиск уже нашёл ближайшие варианты по сроку/дате/типу — сразу показать их; два пустых поиска или пустой probe — можно leave. Пустой каталог — можно сразу. Corporate — leave по просьбе человека или reason про корпоративное размещение, поиск не обязателен. Terminal category, которую код не ставил, leave не открывает.
+5. Поиск: нельзя сдаться до первого search; после показанных опций при отказе сначала спросить, что не так; после ответа искать дальше; если пустой поиск уже нашёл ближайшие варианты по сроку/дате/типу — сразу показать их; два пустых поиска или пустой probe — можно leave. Пустой каталог — можно сразу. Corporate — leave по просьбе человека или reason про корпоративное размещение, поиск не обязателен. Terminal category, которую код не ставил, leave не открывает. `wants_end` открывает leave без лестницы OOB и без unit in focus.
 
 `assertHandoffAllowed` закрывает `leave_chat`, `redirect_to_operator` и handoff-текст в `make_answer`.
 
@@ -368,7 +369,7 @@ Sandbox CRM не пишет. Карточка сделки в Analysis — previ
 
 **B.** Без текста клиенту → disconnected → leave → operator.
 
-Staff takeover: без ответа сотруднику, CRM leave, handoff оператору.
+Staff takeover: без ответа сотруднику, CRM leave. `staff_message` переводит сессию на автора сообщения. `staff_pickup` сессию сотруднику не отбирает и в очередь не возвращает.
 
 Operator summary собирается моделью по skill `operator_summary` и остаётся во внутреннем state, клиенту не уходит.
 
@@ -378,7 +379,7 @@ Operator summary собирается моделью по skill `operator_summar
 
 ## 19. Что пишется в аналитику
 
-Live-ход: user + assistant в `ol_bot_messages` (тело до 5000 символов), upsert `ol_bot_chats` (метрики ответа, credits = tokens/1000, category, tags=scenario). Meta хода: model, tools, analysis, slots, filters, safety_tag, reask_key, preview карточки сделки. `persistLiveTurn` на финальном ходе сейчас глотает ошибку записи (`.catch(() => {})`). Робот-ход тоже пишет user/assistant через тот же тихий catch. Ошибка restore inbox / CRM / notify / handoff пишется в лог worker.
+Live-ход: user + assistant в `ol_bot_messages` (тело до 5000 символов), upsert `ol_bot_chats` (метрики ответа, credits = tokens/1000, category, tags=scenario). Meta хода: model, tools, analysis, slots, filters, safety_tag, reask_key, asked_fields, preview карточки сделки. Early-path пишет тот же полный meta, что и LLM-ход. `shownLinks` в filters нормализуются без `[/url]`. Weekly escalate buckets: `unknown`, `user_requested`, `staff`, `rule`. Ошибка записи хода не глотается. Ошибка restore inbox / CRM / notify / handoff пишется в лог worker.
 
 Sandbox пишет те же таблицы с `is_sandbox=1` и в weekly analytics не попадает. Ошибка `persistSandboxTurn` пишется в `console.error`, ход клиенту всё равно отдаётся.
 
@@ -435,7 +436,7 @@ Sandbox использует тот же pipeline, включая extract дат
 
 Тесты: `moveInExtract`, `answerGuard`, `searchApartment`, `reply`, `handoffGate`, `catalogContract`, `scenarios`, `feedback-regression`, `categories`, `sanitize`, `messageDebounce`, `newChatNotify`, `bitrixDealCard`, `clientNotices`. Полный `npm test` без `--test-force-exit` может зависнуть на открытых handles. Smoke: `npm run smoke:hk`.
 
-Vibe REST, который runtime реально вызывает: `GET /bots/:botId/events`, `POST /bots/:botId/messages`, `POST /bots/:botId/openlines/session/operator`, `POST /openlines/dialogs/lookup`, `POST /openlines/sessions/search`, `GET /chats/:dialogId/users`, `GET /users/:id`, `POST /chat/completions`. Авторизация — заголовок `X-Api-Key`.
+Vibe REST, который runtime реально вызывает: `GET /bots/:botId/events`, `POST /bots/:botId/messages`, `POST /bots/:botId/openlines/session/operator`, `POST /bots/:botId/openlines/session/transfer`, `POST /openlines/dialogs/lookup`, `POST /openlines/sessions/search`, `GET /chats/:dialogId/users`, `GET /users/:id`, `POST /chat/completions`. Авторизация — заголовок `X-Api-Key`.
 
 ---
 

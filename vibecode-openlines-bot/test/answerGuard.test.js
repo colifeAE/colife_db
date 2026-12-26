@@ -24,7 +24,9 @@ import {
 import { createDialogState } from '../lib/state.js';
 import { applyClientQualifyExtract, validateClientQualifyExtract } from '../lib/qualifyExtract.js';
 import { executeTool } from '../lib/tools.js';
+import { setApartmentsCache } from '../lib/catalog.js';
 import { emptySearchSafetyReply } from '../lib/bot.js';
+import { setAskedQualifyFieldsTestHook } from '../lib/askedQualifyFields.js';
 import { askedQualifyFieldsTestStandIn, installAskedQualifyFieldsTestHook, warmTestHandbooks } from './helpers.js';
 
 warmTestHandbooks();
@@ -140,6 +142,74 @@ test('booked claim is blocked when the client named only a listing price', async
   );
   assert.equal(blocked.ok, false);
   assert.equal(blocked.error, 'invented_unit_status');
+});
+
+test('not-found claim is blocked when the client named no unit or catalog link', async () => {
+  const state = createDialogState();
+  state.transcript = ['User: More info please Is it shared room?'];
+  const blocked = await guardMakeAnswer(
+    state,
+    'I couldn\'t find that specific property in our catalog. When are you planning to move in and for how long?',
+  );
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.error, 'invented_unit_status');
+});
+
+test('out of budget offer may say the requested type does not fit after search hits', async () => {
+  const state = createDialogState();
+  state.language = 'en';
+  state.routingMoveInDate = '31-01-2027';
+  state.savedMoveInDate = '31-01-2027';
+  state.period = 12;
+  state.budget = 10000;
+  state.apartmentType = 'apartment';
+  state.types = [0, 1, 2, 3];
+  const link = 'https://colife.hk/tproduct/950566345633-studio-kam-hei-mansion-central';
+  const allowed = await guardMakeAnswer(
+    state,
+    `Nothing matched the requested type in this budget. Studio 22500 HKD ${link}. Does this option work?`,
+    {
+      searchedThisTurn: true,
+      lastSearchCount: 1,
+      lastSearchLinks: [link],
+      lastSearchResult: { apartments: [{ apartment: { apartmentId: 950566345633, link } }] },
+    },
+  );
+  assert.equal(allowed.ok, true);
+});
+
+test('shown catalog budget question must quote the shown prices', async () => {
+  setApartmentsCache([
+    {
+      uid: '950566345633',
+      apartmentId: 950566345633,
+      title: 'Studio, Kam Hei Mansion, Central',
+      link: 'https://colife.hk/tproduct/950566345633-studio-kam-hei-mansion-central',
+      type: 'Studio',
+      price: 22500,
+      priceVariants: [{ period: '12 months', price: '22500' }],
+    },
+  ], 2);
+  const state = createDialogState();
+  state.extras.portalId = 2;
+  state.budget = 10000;
+  state.period = 12;
+  state.apartmentType = 'apartment';
+  state.routingMoveInDate = '31-01-2027';
+  state.savedMoveInDate = '31-01-2027';
+  state.shownLinks = ['https://colife.hk/tproduct/950566345633-studio-kam-hei-mansion-central'];
+  state.extras.shownCatalogPriceAskedThisTurn = true;
+  const blocked = await guardMakeAnswer(
+    state,
+    'I can offer more expensive options for private apartments. Would you like to see more?',
+  );
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.error, 'shown_catalog_price_required');
+  const quoted = await guardMakeAnswer(
+    state,
+    'The studio already shown is 22500 HKD. Your budget is 10000 HKD. Does this option work?',
+  );
+  assert.equal(quoted.ok, true);
 });
 
 test('missing move-in blocks asking stay or budget first', async () => {
@@ -582,6 +652,14 @@ test('wait-only reply is blocked', async () => {
   );
   assert.equal(selfBook.ok, false);
   assert.equal(selfBook.error, 'bot_self_book');
+  const viewing = await guardMakeAnswer(
+    state,
+    'Please let our manager know which day and time works best for you, and they will arrange the viewings.',
+    {},
+  );
+  assert.equal(viewing.ok, false);
+  assert.equal(viewing.error, 'bot_self_book');
+  assert.match(String(viewing.agentInstruction || ''), /ask_move_in/);
 });
 
 test('short EN reply blocked when language=ru', async () => {
@@ -674,7 +752,7 @@ test('long-stay question cannot be replaced by only a move-in ask', async () => 
   assert.equal(skippedDate.error, 'move_in_required');
 });
 
-test('same unanswered qualify question is not asked twice in a row', async () => {
+test('missing move-in can be asked again and still blocks later qualify fields', async () => {
   const state = createDialogState();
   state.language = 'en';
   state.transcript = [
@@ -687,14 +765,27 @@ test('same unanswered qualify question is not asked twice in a row', async () =>
     'If you decide to look for something specific, please let me know your planned move-in date and stay duration.',
     {},
   );
-  assert.equal(repeated.ok, false);
-  assert.equal(repeated.error, 'same_question_repeat');
+  assert.equal(repeated.ok, true);
   const otherField = await guardMakeAnswer(state, 'What type of accommodation are you looking for?', {});
-  assert.equal(otherField.ok, true);
-  assert.equal(await nextUnrepeatedQualifyNoticeKey(state), 'ask_type');
+  assert.equal(otherField.ok, false);
+  assert.equal(otherField.error, 'move_in_required');
+  assert.equal(nextMissingQualifyNoticeKey(state), 'ask_move_in');
 });
 
-test('same unanswered qualify question is blocked in Russian and Cantonese rephrasings', async () => {
+test('unrepeated qualify notice asks the still-missing field instead of continue_known', async () => {
+  const state = createDialogState();
+  state.language = 'en';
+  state.transcript = [
+    'User: Hi',
+    'Bot: When are you planning to move in, for how long, what type of accommodation, and what is your monthly budget?',
+    'User: under 10k but not shared',
+  ];
+  assert.equal(nextMissingQualifyNoticeKey(state), 'ask_move_in');
+  assert.equal(await nextUnrepeatedQualifyNoticeKey(state), 'ask_move_in');
+  assert.notEqual(await nextUnrepeatedQualifyNoticeKey(state), 'continue_known');
+});
+
+test('missing move-in can be repeated in Russian and Cantonese; later fields stay blocked', async () => {
   const ru = createDialogState();
   ru.language = 'ru';
   ru.transcript = [
@@ -704,11 +795,10 @@ test('same unanswered qualify question is blocked in Russian and Cantonese rephr
   ];
   const ruPacked = await guardMakeAnswer(
     ru,
-    'Чтобы подобрать варианты, просто напишите мне дату заезда, желаемый срок и бюджет.',
+    'Чтобы подобрать варианты, просто напишите мне дату заезда и желаемый срок.',
     {},
   );
-  assert.equal(ruPacked.ok, false);
-  assert.equal(ruPacked.error, 'same_question_repeat');
+  assert.equal(ruPacked.ok, true);
   const ruPackedState = createDialogState();
   ruPackedState.language = 'ru';
   const ruFirstPacked = await guardMakeAnswer(
@@ -719,10 +809,10 @@ test('same unanswered qualify question is blocked in Russian and Cantonese rephr
   assert.equal(ruFirstPacked.ok, false);
   assert.equal(ruFirstPacked.error, 'qualify_fields_packed');
   const ruRepeat = await guardMakeAnswer(ru, 'На какую дату планируете заселение?', {});
-  assert.equal(ruRepeat.ok, false);
-  assert.equal(ruRepeat.error, 'same_question_repeat');
+  assert.equal(ruRepeat.ok, true);
   const ruOther = await guardMakeAnswer(ru, 'Какой тип жилья вам нужен?', {});
-  assert.equal(ruOther.ok, true);
+  assert.equal(ruOther.ok, false);
+  assert.equal(ruOther.error, 'move_in_required');
 
   const yue = createDialogState();
   yue.language = 'yue';
@@ -732,10 +822,10 @@ test('same unanswered qualify question is blocked in Russian and Cantonese rephr
     'User: 只係睇下',
   ];
   const yueRepeat = await guardMakeAnswer(yue, '你想幾時到香港？', {});
-  assert.equal(yueRepeat.ok, false);
-  assert.equal(yueRepeat.error, 'same_question_repeat');
+  assert.equal(yueRepeat.ok, true);
   const yueOther = await guardMakeAnswer(yue, '你想租邊種單位？', {});
-  assert.equal(yueOther.ok, true);
+  assert.equal(yueOther.ok, false);
+  assert.equal(yueOther.error, 'move_in_required');
 
   const en = createDialogState();
   en.language = 'en';
@@ -745,10 +835,81 @@ test('same unanswered qualify question is blocked in Russian and Cantonese rephr
     'User: ok',
   ];
   const enRepeat = await guardMakeAnswer(en, 'When do you want to arrive?', {});
-  assert.equal(enRepeat.ok, false);
-  assert.equal(enRepeat.error, 'same_question_repeat');
+  assert.equal(enRepeat.ok, true);
   const enType = await guardMakeAnswer(en, 'Room or apartment?', {});
-  assert.equal(enType.ok, true);
+  assert.equal(enType.ok, false);
+  assert.equal(enType.error, 'move_in_required');
+});
+
+test('remaining stay can be asked after the client filled only the move-in', async () => {
+  const state = createDialogState();
+  state.language = 'en';
+  state.routingMoveInDate = '01-01-2027';
+  state.savedMoveInDate = '01-01-2027';
+  state.transcript = [
+    'User: Hi',
+    'Bot: When are you planning to move in and for how long?',
+    'User: In Jan',
+  ];
+  state.extras.slotsBeforeQualifyFlex = { move_in: false, period: false };
+  state.extras.slotsAfterHydrate = { move_in: true, period: false, moveInValue: '01-01-2027' };
+  const asked = await guardMakeAnswer(state, 'How long are you planning to stay?');
+  assert.equal(asked.ok, true);
+});
+
+test('already shown catalog is not listed again without a new search', async () => {
+  const state = createDialogState();
+  state.language = 'en';
+  state.routingMoveInDate = '31-01-2027';
+  state.period = 12;
+  state.budget = 8000;
+  state.apartmentType = 'apartment';
+  state.types = [0];
+  state.shownLinks = ['https://colife.hk/tproduct/1'];
+  const blocked = await guardMakeAnswer(
+    state,
+    'Here are the options: [url=https://colife.hk/tproduct/1]Studio[/url] for 21900. How do they look?',
+    { searchedThisTurn: false, lastSearchCount: 0 },
+  );
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.error, 'catalog_repeat');
+});
+
+test('shown catalog amenity answer is allowed without relisting links', async () => {
+  const state = createDialogState();
+  state.language = 'en';
+  state.routingMoveInDate = '31-01-2027';
+  state.savedMoveInDate = '31-01-2027';
+  state.period = 12;
+  state.budget = 10000;
+  state.apartmentType = 'apartment';
+  state.types = [0, 1, 2, 3];
+  state.shownLinks = [
+    'https://colife.hk/tproduct/950566345633-studio-kam-hei-mansion-central',
+    'https://colife.hk/tproduct/13-single-room',
+  ];
+  setAskedQualifyFieldsTestHook(() => ({
+    asked_fields: [],
+    showed_catalog: true,
+    offers_catalog: true,
+  }));
+  const allowed = await guardMakeAnswer(
+    state,
+    'The single room has a shared bathroom. The studio has its own bathroom. Would you like to consider either of these?',
+    { searchedThisTurn: false, lastSearchCount: 0 },
+  );
+  installAskedQualifyFieldsTestHook();
+  assert.equal(allowed.ok, true);
+});
+
+test('missing stay blocks asking budget first', async () => {
+  const state = createDialogState();
+  state.routingMoveInDate = '31-01-2027';
+  const blocked = await guardMakeAnswer(state, 'What is your monthly budget?');
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.error, 'period_required');
+  const asked = await guardMakeAnswer(state, 'How long are you planning to stay?');
+  assert.equal(asked.ok, true);
 });
 
 test('occupancy offer blocks leave until viewing or human request', async () => {
@@ -1083,6 +1244,21 @@ test('empty search must state reason before flex; apartment-only blocks room pus
   );
   assert.notEqual(bothOk.error, 'apartment_only_no_room');
 
+  const shownRoom = createDialogState();
+  shownRoom.language = 'en';
+  shownRoom.apartmentType = 'apartment';
+  shownRoom.types = [0];
+  shownRoom.budget = 10000;
+  shownRoom.period = 12;
+  shownRoom.routingMoveInDate = '31-01-2027';
+  shownRoom.shownLinks = ['https://colife.hk/tproduct/623388948492'];
+  shownRoom.extras.oobRoomsOffered = true;
+  const sharingAnswer = await guardMakeAnswer(
+    shownRoom,
+    'The studio is a private unit. The single room has a private bedroom; the bathroom and living area are shared.',
+  );
+  assert.notEqual(sharingAnswer.error, 'apartment_only_no_room');
+
   const ok = await guardMakeAnswer(
     state,
     'I could not find an apartment matching your filters today at 20000. Would you like to try a later move-in date or a different apartment type?',
@@ -1138,7 +1314,7 @@ test('empty-search answer must follow the proven probe', async () => {
   stay.extras.emptySearchProbe = { kind: 'period', period: 12, count: 3, minPrice: 9120 };
   const stayBudget = await guardMakeAnswer(
     stay,
-    'Nothing matches your current criteria. The minimum price for a single room for 5 months is 10,720 HKD. Would you be able to increase your budget?',
+    'No matching options for your current criteria. The minimum price for a single room for 5 months is 10,720 HKD. Would you be able to increase your budget?',
     { searchedThisTurn: true, lastSearchCount: 0 },
   );
   assert.equal(stayBudget.ok, false);
@@ -1326,6 +1502,12 @@ test('qualify reply cannot pack more than two missing fields', async () => {
     'When exactly are you planning to move in, and for how long?',
   );
   assert.equal(two.ok, true);
+  const packedAfterMinStay = await guardMakeAnswer(
+    createDialogState(),
+    'The minimum stay is 30 days. To find the best deals for you, could you please let me know your planned move-in date, stay duration, and monthly budget?',
+  );
+  assert.equal(packedAfterMinStay.ok, false);
+  assert.equal(packedAfterMinStay.error, 'qualify_fields_packed');
 });
 
 test('mixed budget batch gets a some-above caption', () => {

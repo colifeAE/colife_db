@@ -126,15 +126,28 @@ export function normalizeBotReplyActs(raw) {
 }
 
 /**
+ * Asked fields from a classify payload. A missing or non-array asked_fields means none.
+ *
+ * @param {unknown} raw
+ * @returns {unknown[]}
+ */
+export function askedFieldsFromClassifyPayload(raw) {
+  if (Array.isArray(raw)) return raw;
+  if (!raw || typeof raw !== 'object') return [];
+  const value = raw.asked_fields ?? raw.askedFields;
+  if (Array.isArray(value)) return value;
+  if (typeof value === 'string' && value.trim()) return [value.trim()];
+  return [];
+}
+
+/**
  * Keep only known qualify field names from the model payload.
  *
  * @param {unknown} raw
  * @returns {Array<'move_in'|'period'|'type'|'budget'|'residents'|'unit'|'area'>}
  */
 export function normalizeAskedQualifyFields(raw) {
-  const list = Array.isArray(raw)
-    ? raw
-    : (raw && typeof raw === 'object' && Array.isArray(raw.asked_fields) ? raw.asked_fields : []);
+  const list = askedFieldsFromClassifyPayload(raw);
   /** @type {Array<'move_in'|'period'|'type'|'budget'|'residents'|'unit'|'area'>} */
   const fields = [];
   for (const item of list) {
@@ -198,12 +211,12 @@ export async function classifyAskedQualifyFields(input) {
         content: [
           'Classify what this bot message asks and does.',
           'Return JSON only with keys asked_fields, wait_only, self_book, goodbye, area_ask, short_term_notice, postponed_notice, empty_search_explain, offer_caption, oob_sharing_ask, false_fit, false_period, handoff, room_push, unit_unavailable, offers_catalog, showed_catalog, flex_ask, kb_answered, plural_options.',
-          'asked_fields may contain only move_in, period, type, budget, residents, unit, area.',
+          'asked_fields is always an array, never false or a string. Use [] when the message asks none of the qualify fields. asked_fields may contain only move_in, period, type, budget, residents, unit, area.',
           'Include a field when the message asks, invites, or tells the client to provide that information, in any language or phrasing.',
           'move_in is the check-in or arrival day. period is how long they will stay. type is room, studio, apartment, or bedroom count. budget is the monthly amount they can pay. residents is who will stay. unit is a unit number or catalog link. area is a district.',
-          'A request to write, share, tell, or let you know the date, stay, type, or budget counts even without a question mark, and even if it says later or if they decide.',
+          'A request to write, share, tell, or let you know the date, stay, type, or budget counts even without a question mark, and even if it says later or if they decide. Include every such field when one sentence asks for several of them. A 30-day minimum stay sentence does not remove those asked fields.',
           'Do not include a field when the message only mentions a known date, stay, type, or price, shows catalog options, confirms whether a shown option fits, greets, hands off, or says goodbye.',
-          'wait_only is true only if the message asks the client to wait and does not give options or the next question. self_book is true if the bot offers to book or arrange viewing itself. goodbye is a polite closing. area_ask asks the client for a district. short_term_notice states the 30-day minimum stay. postponed_notice says booking is not open yet or asks if the client can move in earlier. empty_search_explain says nothing matched the current filters. offer_caption is budget, budget_mixed, period, move_in, or type when the message offers options above budget or with another stay, date, or type. oob_sharing_ask asks whether the client would consider a coliving room. false_fit says the unit fits the requested date. false_period says the requested stay fits. handoff says the bot is connecting the client to a person, not only that a manager will later confirm availability. room_push suggests a shared room. unit_unavailable says a unit is booked or unavailable. offers_catalog offers listings. showed_catalog already showed listings. flex_ask is period, move_in, budget, or type when the message asks to change that filter. kb_answered includes long_stay when the message states the allowed stay length, such as stays can be 1 to 12 months, even if it also asks a qualify field. Asking how long the client will stay is not a long_stay answer. kb_answered includes whatsapp when the message answers a WhatsApp or phone-contact question. kb_answered includes discount when the message answers a discount or promo question. plural_options calls one result several options.',
+          'wait_only is true only if the message asks the client to wait and does not give options or the next question. self_book is true if the bot offers to book, schedule, or arrange a viewing itself, including asking when to schedule viewings or asking the client to tell a manager which day works for viewings. goodbye is a polite closing. area_ask asks the client for a district. short_term_notice states the 30-day minimum stay. postponed_notice says booking is not open yet or asks if the client can move in earlier. empty_search_explain says nothing matched the current filters. offer_caption is budget, budget_mixed, period, move_in, or type when the message offers options above budget or with another stay, date, or type. oob_sharing_ask asks whether the client would consider a coliving room. false_fit says the unit fits the requested date. false_period says the requested stay fits. handoff says the bot is connecting the client to a person, not only that a manager will later confirm availability. room_push suggests a shared room or a room in a shared apartment. unit_unavailable says a unit is booked, unavailable, or not found. offers_catalog offers listings. showed_catalog already showed listings. flex_ask is period, move_in, budget, or type when the message asks to change that filter. kb_answered includes long_stay when the message states the allowed stay length, such as stays can be 1 to 12 months, even if it also asks a qualify field. Asking how long the client will stay is not a long_stay answer. kb_answered includes whatsapp when the message answers a WhatsApp or phone-contact question. kb_answered includes discount when the message answers a discount or promo question. plural_options calls one result several options.',
           'Do not invent fields the message does not ask.',
         ].join(' '),
       },
@@ -287,17 +300,29 @@ export async function classifyAskedQualifyFields(input) {
         role: 'assistant',
         content: '{"asked_fields":["move_in"],"kb_answered":["discount"]}',
       },
+      {
+        role: 'user',
+        content: 'Please let our manager know which day and time works best for you, and they will arrange the viewings.',
+      },
+      {
+        role: 'assistant',
+        content: '{"asked_fields":[],"self_book":true}',
+      },
       { role: 'user', content: text },
     ],
   });
   const usage = completion?.usage || {};
   const credits = Number(usage.total_tokens || usage.prompt_tokens || 0) / 1000;
-  const parsed = parseQualifyExtractPayload(completionText(completion?.choices?.[0]?.message?.content));
-  if (!parsed || !Array.isArray(parsed.asked_fields)) {
+  const content = completionText(completion?.choices?.[0]?.message?.content);
+  const parsed = parseQualifyExtractPayload(content);
+  if (!parsed) {
+    console.error('ol-bot asked qualify fields invalid payload', {
+      preview: String(content || '').slice(0, 180),
+    });
     throw new Error('asked_qualify_fields_invalid_payload');
   }
   return {
-    fields: normalizeAskedQualifyFields(parsed.asked_fields),
+    fields: normalizeAskedQualifyFields(parsed),
     acts: normalizeBotReplyActs(parsed),
     credits: Number.isFinite(credits) ? credits : 0,
   };

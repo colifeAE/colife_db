@@ -189,6 +189,9 @@ test('operator and booking intents keep only classified flags', () => {
   });
   assert.equal(normalized.wantsOperator, true);
   assert.equal(normalized.offerReject, false);
+  const ended = normalizeClientIntent({ wants_end: true, offer_reject: true });
+  assert.equal(ended.wantsEnd, true);
+  assert.equal(ended.offerReject, false);
   assert.equal(normalized.languageSwitch, null);
   assert.equal(normalized.kbQuestion, null);
   const state = createDialogState();

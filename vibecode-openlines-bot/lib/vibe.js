@@ -39,11 +39,11 @@ export async function getEvents(apiKey, botId, query = {}) {
   return vibeFetch(apiKey, `/bots/${botId}/events${suffix}`);
 }
 
-/** @type {{ sendMessage?: Function, handoffToOperator?: Function, findOpenlineDealId?: Function, findOpenlineSessionsByChatIds?: Function, listChatUsers?: Function, getPortalUser?: Function }|null} */
+/** @type {{ sendMessage?: Function, handoffToOperator?: Function, transferSessionToUser?: Function, findOpenlineDealId?: Function, findOpenlineSessionsByChatIds?: Function, listChatUsers?: Function, getPortalUser?: Function }|null} */
 let testHooks = null;
 
 /**
- * @param {{ sendMessage?: Function, handoffToOperator?: Function, findOpenlineDealId?: Function, findOpenlineSessionsByChatIds?: Function, listChatUsers?: Function, getPortalUser?: Function }|null} hooks
+ * @param {{ sendMessage?: Function, handoffToOperator?: Function, transferSessionToUser?: Function, findOpenlineDealId?: Function, findOpenlineSessionsByChatIds?: Function, listChatUsers?: Function, getPortalUser?: Function }|null} hooks
  */
 export function setVibeTestHooks(hooks) {
   testHooks = hooks;
@@ -196,6 +196,24 @@ export async function handoffToOperator(apiKey, botId, chatId) {
   return vibeFetch(apiKey, `/bots/${botId}/openlines/session/operator`, {
     method: 'POST',
     body: JSON.stringify({ chatId }),
+  });
+}
+
+/**
+ * Transfer the open-line session from the bot to a portal employee.
+ *
+ * @param {string} apiKey
+ * @param {number|string} botId
+ * @param {number|string} chatId
+ * @param {number|string} userId
+ */
+export async function transferSessionToUser(apiKey, botId, chatId, userId) {
+  if (testHooks?.transferSessionToUser) {
+    return testHooks.transferSessionToUser(apiKey, botId, chatId, userId);
+  }
+  return vibeFetch(apiKey, `/bots/${botId}/openlines/session/transfer`, {
+    method: 'POST',
+    body: JSON.stringify({ chatId, userId, leave: true }),
   });
 }
 

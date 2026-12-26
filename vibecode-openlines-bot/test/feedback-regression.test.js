@@ -133,13 +133,13 @@ test('feedback #7 nov 23 not poisoned by unit 853.1', () => {
 test('feedback #8 sharing master-room', () => {
   const s = run([
     'Dubai',
-    'I want to rent master-room from 25 december',
+    'I want to rent master-room from 28 december',
     '3 month and 4k',
-  ], [null, expectedMoveInDdMm(25, 12), null]);
+  ], [null, expectedMoveInDdMm(28, 12), null]);
   assert.equal(s.activeScenario, 'sharing');
   assert.equal(s.apartmentType, 'room');
   assert.equal(s.budget, 4000);
-  assert.equal(s.routingMoveInDate, expectedMoveInDdMm(25, 12));
+  assert.equal(s.routingMoveInDate, expectedMoveInDdMm(28, 12));
 });
 
 test('feedback #9 short-term weekly stay 1-14 days', () => {
@@ -211,7 +211,7 @@ test('feedback #13 immediate 4000 below catalog min → out_of_budget', () => {
   );
   const state = createDialogState();
   state.extras.portalId = 1;
-  for (const text of ['Need to move immediately 4000']) {
+  for (const text of ['Need to move immediately 4000 for 3 months']) {
     if (!isRobotOnlyMessage(text)) {
       applyClientMoveInDate(state, isoPlusDays(0));
       hydrateClientTurn(state, text);

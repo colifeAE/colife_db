@@ -421,6 +421,16 @@ export function catalogAvailableFromDate(availableFrom) {
 }
 
 /**
+ * Catalog availableFrom without a leading From prefix for client quotes.
+ *
+ * @param {string|null|undefined} availableFrom
+ * @returns {string}
+ */
+export function catalogAvailableFromLabel(availableFrom) {
+  return String(availableFrom || '').trim().replace(/^from\s+/i, '');
+}
+
+/**
  * Shift a move-in date by N calendar months (DD-MM-YYYY).
  *
  * @param {string|null|undefined} value
@@ -1874,7 +1884,7 @@ export function searchApartments(args, sourceApartments) {
         period: stay,
         priceUnit: item.priceUnit,
         priceVariants: item.priceVariants,
-        availableFrom: item.availableFrom || '',
+        availableFrom: catalogAvailableFromLabel(item.availableFrom),
       };
       if (priceForPeriod != null) apartment.priceForPeriod = priceForPeriod;
       if (item.comment) apartment.comment = item.comment;
@@ -1950,6 +1960,16 @@ export function classifyBudgetTarget(args, sourceApartments) {
     };
   }
 
+  const period = Number(args.period);
+  if (!(period >= 1)) {
+    return {
+      hasMatch: false,
+      days_to_checkin: days,
+      agentInstruction:
+        'Stay length (≥30 days) still missing — do not qualify target/supertarget yet. Ask period (and any other missing slot), then classify/qualify again. If stay < 30 days use short_term instead.',
+    };
+  }
+
   // Absolute catalog floor (no PRICE_FLEX): below min → out_of_budget even if today/tomorrow.
   const typeLabels = (args.types ?? []).map((item) => typeToLabel(item)).filter(Boolean);
   const classifyMoveIn = parseIsoDate(args.move_in_date) || new Date();
@@ -1992,16 +2012,6 @@ export function classifyBudgetTarget(args, sourceApartments) {
     };
   }
 
-  const period = Number(args.period);
-  if (!(period >= 1)) {
-    return {
-      hasMatch: found.exactCount > 0,
-      days_to_checkin: days,
-      min_price: catalogMin ?? undefined,
-      agentInstruction:
-        'Stay length (≥30 days) still missing — do not qualify target/supertarget yet. Ask period (and any other missing slot), then classify/qualify again. If stay < 30 days use short_term instead.',
-    };
-  }
   // Today/tomorrow + budget at/above catalog floor → always supertarget (even if no exact match yet).
   if (days <= 1) {
     return {
@@ -2782,31 +2792,32 @@ export function emptySearchProbeInstruction(probe, ctx = {}) {
  */
 export function emptySearchProbeSafetyText(probe, lang, currency = '') {
   const ru = lang === 'ru';
+  const yue = lang === 'yue';
   const money = (n) => (currency ? `${n} ${currency}` : String(n));
   if (!probe?.kind) {
-    return ru
-      ? 'По текущим параметрам свободных вариантов нет, и другое изменение срока, даты, бюджета или типа в каталоге тоже ничего не открывает.'
-      : 'No options match the current filters, and changing stay, date, budget, or type does not open any catalog options either.';
+    if (ru) return 'По текущим параметрам свободных вариантов нет, и другое изменение срока, даты, бюджета или типа в каталоге тоже ничего не открывает.';
+    if (yue) return '而家呢啲條件冇空房，改租期、入住日、預算或者類型都開唔到目錄選項。';
+    return 'No options match the current filters, and changing stay, date, budget, or type does not open any catalog options either.';
   }
   if (probe.kind === 'period') {
-    return ru
-      ? `По текущим параметрам свободных вариантов нет. Ближайшие варианты в каталоге — при сроке ${probe.period} мес.${probe.minPrice != null ? ` от ${money(probe.minPrice)}` : ''}. Подойдёт такой срок?`
-      : `No options match the current filters. The closest catalog options need a ${probe.period}-month stay${probe.minPrice != null ? ` from ${money(probe.minPrice)}` : ''}. Would that stay work?`;
+    if (ru) return `По текущим параметрам свободных вариантов нет. Ближайшие варианты в каталоге — при сроке ${probe.period} мес.${probe.minPrice != null ? ` от ${money(probe.minPrice)}` : ''}. Подойдёт такой срок?`;
+    if (yue) return `而家呢啲條件冇空房。目錄最近嘅選項要租 ${probe.period} 個月${probe.minPrice != null ? `，由 ${money(probe.minPrice)} 起` : ''}。呢個租期得唔得？`;
+    return `No options match the current filters. The closest catalog options need a ${probe.period}-month stay${probe.minPrice != null ? ` from ${money(probe.minPrice)}` : ''}. Would that stay work?`;
   }
   if (probe.kind === 'move_in') {
-    return ru
-      ? `На вашу дату заезда свободных вариантов нет. Ближайшие варианты появляются при заезде до ${probe.moveIn}. Подойдёт эта дата?`
-      : `No options fit that move-in date. The closest options appear for move-in ${probe.moveIn}. Would that date work?`;
+    if (ru) return `На вашу дату заезда свободных вариантов нет. Ближайшие варианты появляются при заезде до ${probe.moveIn}. Подойдёт эта дата?`;
+    if (yue) return `你嘅入住日冇空房。最近嘅選項要 ${probe.moveIn} 入住。呢個日期得唔得？`;
+    return `No options fit that move-in date. The closest options appear for move-in ${probe.moveIn}. Would that date work?`;
   }
   if (probe.kind === 'budget') {
-    return ru
-      ? `По текущим параметрам в бюджете вариантов нет. Ближайшие варианты в каталоге от ${money(probe.budget)}. Подойдёт такой вариант?`
-      : `Nothing fits the current budget. The closest catalog options start from ${money(probe.budget)}. Would one of those work?`;
+    if (ru) return `По текущим параметрам в бюджете вариантов нет. Ближайшие варианты в каталоге от ${money(probe.budget)}. Подойдёт такой вариант?`;
+    if (yue) return `而家預算冇合適選項。目錄最近嘅選項由 ${money(probe.budget)} 起。呢個得唔得？`;
+    return `Nothing fits the current budget. The closest catalog options start from ${money(probe.budget)}. Would one of those work?`;
   }
   const labels = (probe.types || []).map((code) => typeToLabel(code)).filter(Boolean).join(', ');
-  return ru
-    ? `По текущим параметрам свободных вариантов нет. Ближайшие варианты в каталоге — ${labels}. Подойдёт этот тип?`
-    : `No options match the current filters. The closest catalog options are ${labels}. Would that type work?`;
+  if (ru) return `По текущим параметрам свободных вариантов нет. Ближайшие варианты в каталоге — ${labels}. Подойдёт этот тип?`;
+  if (yue) return `而家呢啲條件冇空房。目錄最近嘅選項係 ${labels}。呢個類型得唔得？`;
+  return `No options match the current filters. The closest catalog options are ${labels}. Would that type work?`;
 }
 
 /**

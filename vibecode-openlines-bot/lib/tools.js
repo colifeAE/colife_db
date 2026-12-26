@@ -15,6 +15,7 @@ import {
   searchMoveInDate,
   searchApartments,
   catalogMoveInMissKind,
+  catalogAvailableFromLabel,
   unitFitsMoveIn,
   catalogSearchLimit,
   budgetPriceForSearch,
@@ -63,6 +64,7 @@ import {
   writeMoveInDate,
 } from './crm.js';
 import { clientIntentFlag } from './clientIntent.js';
+import { clientTextHasAmount } from './qualifyExtract.js';
 import { classifiedBotReplyActs, classifyBotReplyForText } from './askedQualifyFields.js';
 import {
   guardMakeAnswer,
@@ -243,6 +245,113 @@ export function findCatalogByListedPrice(portalId, amount) {
 }
 
 /**
+ * Catalog apartments whose links were already sent to the client.
+ *
+ * @param {import('./state.js').DialogState|null|undefined} state
+ * @returns {object[]}
+ */
+export function shownCatalogApartments(state) {
+  const shownIds = new Set(mergeSearchExcludeIds(state || {}));
+  if (!shownIds.size) return [];
+  return loadOfferApartments(catalogPortalId(state)).filter((item) => {
+    const id = Number(item?.apartmentId ?? item?.uid);
+    return Number.isFinite(id) && shownIds.has(id);
+  });
+}
+
+/**
+ * True when the named amount is a headline or ladder price of an already shown unit.
+ *
+ * @param {import('./state.js').DialogState|null|undefined} state
+ * @param {number|null|undefined} amount
+ * @returns {boolean}
+ */
+export function shownCatalogHasAmount(state, amount) {
+  const n = Math.round(Number(amount));
+  if (!Number.isFinite(n) || n <= 0) return false;
+  return shownCatalogApartments(state).some((item) => {
+    if (Math.round(Number(item.price)) === n) return true;
+    return convertPriceVariants(item).some((row) => Math.round(Number(row.price)) === n);
+  });
+}
+
+/**
+ * First already-shown catalog price named in the client text.
+ *
+ * @param {import('./state.js').DialogState|null|undefined} state
+ * @param {string} text
+ * @returns {number|null}
+ */
+export function shownCatalogAmountInText(state, text) {
+  const amounts = String(text || '').match(/\d[\d,]{2,}/g) || [];
+  for (const raw of amounts) {
+    const n = Math.round(Number(String(raw).replace(/,/g, '')));
+    if (shownCatalogHasAmount(state, n)) return n;
+  }
+  return null;
+}
+
+/**
+ * True when the client text names the already saved monthly budget.
+ *
+ * @param {import('./state.js').DialogState|null|undefined} state
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function shownCatalogSavedBudgetInText(state, text) {
+  const saved = Math.round(Number(state?.budget));
+  if (!Number.isFinite(saved) || saved <= 0) return false;
+  return clientTextHasAmount(text, saved);
+}
+
+/**
+ * True when already shown catalog options must be answered instead of searched again.
+ *
+ * @param {import('./state.js').DialogState|null|undefined} state
+ * @returns {boolean}
+ */
+export function shownCatalogQuestionBlocksSearch(state) {
+  if (!(state?.shownLinks || []).length) return false;
+  if (state.extras?.shownCatalogPriceAskedThisTurn) return true;
+  return /\?/.test(String(state.extras?.lastClientText || ''))
+    && !clientIntentFlag(state, 'moreOptions')
+    && !clientIntentFlag(state, 'allOptions')
+    && !clientIntentFlag(state, 'offerReject')
+    && !state.extras?.offerFeedbackDone
+    && !state.extras?.lastOfferRejected
+    && !state.extras?.lastSearchNotFound;
+}
+
+/**
+ * After catalog options are shown, a question about a shown price is not a new client budget.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {Partial<import('./qualifyExtract.js').QualifyExtractResult>|null|undefined} extracted
+ * @param {string} text
+ * @returns {void}
+ */
+export function keepBudgetAgainstShownListingPrice(state, extracted, text) {
+  if (!state || !extracted) return;
+  if (!(state.shownLinks || []).length) return;
+  const saved = Number(state.budget);
+  if (!(saved > 0)) return;
+  const shownAsked = shownCatalogAmountInText(state, text);
+  if (/\?/.test(String(text || '')) && shownAsked != null) {
+    extracted.budget = null;
+    if (extracted.listingPrice == null) extracted.listingPrice = shownAsked;
+    return;
+  }
+  const asked = extracted.listingPrice ?? extracted.budget;
+  if (asked == null || Number(asked) === saved) return;
+  if (!shownCatalogHasAmount(state, asked)) return;
+  if (!/\?/.test(String(text || '')) && extracted.listingPrice == null && extracted.budget != null) {
+    return;
+  }
+  extracted.budget = null;
+  if (extracted.listingPrice == null) extracted.listingPrice = Number(asked);
+}
+
+/**
  * Resolve catalog unit into state when number is known but lookup not done yet.
  * Marks not_found only when catalog is already loaded and the unit is absent.
  *
@@ -300,7 +409,7 @@ export function buildUnitQuote(state, found) {
     link: found.link,
     area: found.area,
     type: found.type,
-    availableFrom: found.availableFrom || '',
+    availableFrom: catalogAvailableFromLabel(found.availableFrom),
     price: priceForPeriod != null ? priceForPeriod : found.price,
     priceForPeriod: priceForPeriod != null ? priceForPeriod : null,
     periodMonths: period,
@@ -347,7 +456,7 @@ function appendMissingSearchLinks(text, runtime) {
     const bits = [
       `${idx + 1}. ${apt.title || 'Option'}: ${apt.link}`,
       price != null ? `(${price})` : '',
-      apt.availableFrom ? `available ${apt.availableFrom}` : '',
+      apt.availableFrom ? `available ${catalogAvailableFromLabel(apt.availableFrom)}` : '',
       apt.comment ? `— ${apt.comment}` : '',
     ].filter(Boolean);
     return bits.join(' ');
@@ -435,6 +544,7 @@ export async function assertHandoffAllowed(state, leaveReason = null, runtime = 
 }
 
 export function handoffSearchGate(state, leaveReason = null) {
+  if (clientIntentFlag(state, 'wantsEnd')) return null;
   const scenario = state.activeScenario || '';
   const category = state.category || '';
   if (scenario === 'corporate_accommodation' || category === 'corporate_accommodation') {
@@ -470,13 +580,17 @@ export function handoffSearchGate(state, leaveReason = null) {
   if (state.extras?.catalogEmpty) return null;
   if (emptySearchHandoffDue(state)) return null;
   if (isCatalogUnitConfirmed(state)) {
-    if (clientIntentFlag(state, 'wantsOperator') || clientIntentFlag(state, 'wantsBooking')) return null;
+    if (
+      clientIntentFlag(state, 'wantsOperator')
+      || clientIntentFlag(state, 'wantsBooking')
+      || clientIntentFlag(state, 'wantsEnd')
+    ) return null;
     return {
       ok: false,
       blocked: true,
       error: 'unit_in_focus',
       agentInstruction:
-        'Catalog unit is in focus. Keep answering price/dates/availability for that unit. leave_chat only if the client asked for a human/operator or confirmed viewing/booking.',
+        'Catalog unit is in focus. Keep answering price/dates/availability for that unit. leave_chat only if the client asked for a human/operator, confirmed viewing/booking, or ended the conversation.',
     };
   }
 
@@ -741,6 +855,34 @@ export async function executeTool(state, name, args, runtime) {
         error: 'period_required',
         agentInstruction:
           'Ask how long they plan to stay before search_apartments. Do not search the catalog until stay length is known.',
+      };
+    }
+    const shownAlready = (state.shownLinks || []).length > 0;
+    if (shownCatalogQuestionBlocksSearch(state)) {
+      return {
+        ok: false,
+        error: 'offer_answer_required',
+        agentInstruction:
+          'Catalog options are already shown. Answer the client question about those options. Do not search again unless they reject the options, ask for more, or ask to see all.',
+      };
+    }
+    const wantsNextPack = clientIntentFlag(state, 'moreOptions')
+      || clientIntentFlag(state, 'allOptions')
+      || clientIntentFlag(state, 'offerReject')
+      || Boolean(state.extras?.clientAskedMoreOptions)
+      || Boolean(state.extras?.clientAskedAllOptions)
+      || Boolean(state.extras?.offerFeedbackDone)
+      || Boolean(state.extras?.lastOfferRejected)
+      || Boolean(state.extras?.lastSearchNotFound)
+      || Boolean(state.extras?.flexApplied)
+      || Boolean(state.extras?.emptySearchOffered)
+      || Boolean(state.extras?.qualifyFlexOffer);
+    if (shownAlready && !wantsNextPack) {
+      return {
+        ok: false,
+        error: 'offer_answer_required',
+        agentInstruction:
+          'Catalog options are already shown. Answer the client question about those options. Do not search again unless they reject the options, ask for more, or ask to see all.',
       };
     }
     if (
@@ -1285,6 +1427,15 @@ export async function executeTool(state, name, args, runtime) {
   }
 
   if (name === 'get_min_price') {
+    if (runtime?.lastMinPriceResult) {
+      return {
+        ...runtime.lastMinPriceResult,
+        agentInstruction: [
+          runtime.lastMinPriceResult.agentInstruction || '',
+          'get_min_price already returned this turn. Do not call it again. Ask the next missing qualify field or search_apartments.',
+        ].filter(Boolean).join(' '),
+      };
+    }
     const blocked = blockApartmentCatalogTools(state);
     if (blocked) return { ...blocked };
     const period = state.period;
@@ -1309,6 +1460,14 @@ export async function executeTool(state, name, args, runtime) {
           'Ask how long they plan to stay before get_min_price. Do not quote a catalog floor until stay length is known.',
       };
     }
+    if (shownCatalogQuestionBlocksSearch(state)) {
+      return {
+        ok: false,
+        error: 'offer_answer_required',
+        agentInstruction:
+          'Catalog options are already shown. Answer the client question about those options. Do not quote a new catalog floor unless they reject the options, ask for more, or ask to see all.',
+      };
+    }
     const guests = occupancyGuestCount(state);
     const result = getMinPrice(
       types,
@@ -1330,6 +1489,7 @@ export async function executeTool(state, name, args, runtime) {
           `Catalog minimum is ${result.min_price}. Client budget ${budget} — need +${result.budget_gap}. Search and offer the closest catalog options now. Open with: ${overBudgetOfferCaption(state, 2, { lastSearchApartments: [{ apartment: { price: result.min_price } }] }).split(/(?<=[.!?。])\s/)[0]} List price and short description, then ask how the option looks. Do not ask them to raise the budget before they see options.`;
       }
     }
+    if (runtime) runtime.lastMinPriceResult = result;
     return result;
   }
 

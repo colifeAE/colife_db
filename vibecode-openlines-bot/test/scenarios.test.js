@@ -751,7 +751,7 @@ test('sharing below catalog min routes to out_of_budget', () => {
   const state = createDialogState();
   state.extras.portalId = 2;
   applyClientMoveInDate(state, '2027-01-01');
-  hydrateClientTurn(state, 'I need a room beginning of January under 5000 HKD');
+  hydrateClientTurn(state, 'I need a room beginning of January for 3 months under 5000 HKD');
   assert.equal(state.category, 'out_of_budget');
   assert.equal(state.activeScenario, 'out_of_budget');
 });
@@ -778,7 +778,7 @@ test('sharing with no in-budget rooms on the move-in date routes to out_of_budge
   const state = createDialogState();
   state.extras.portalId = 2;
   applyClientMoveInDate(state, '2027-01-20');
-  hydrateClientTurn(state, 'I need a room from 20 January under 10000 HKD');
+  hydrateClientTurn(state, 'I need a room from 20 January for 3 months under 10000 HKD');
   assert.equal(state.category, 'out_of_budget');
   assert.equal(state.activeScenario, 'out_of_budget');
 });
@@ -837,6 +837,25 @@ test('OOB ladder flags survive turn restore', async () => {
   assert.equal(restored.extras.oobTypeFloor, 1);
   assert.equal(restored.extras.offerFeedbackDone, true);
   assert.equal(restored.extras.lastOfferRejected, true);
+});
+
+test('restore strips BBCode tails from shownLinks', async () => {
+  const { applyPersistedQualifyFilters, qualifyFiltersFromState, bucketEscalateReason } = await import('../lib/analytics.js');
+  const state = createDialogState();
+  state.shownLinks = [
+    'https://colife.hk/tproduct/152[/url]',
+    'https://colife.hk/tproduct/152',
+  ];
+  const filters = qualifyFiltersFromState(state);
+  assert.deepEqual(filters.shownLinks, ['https://colife.hk/tproduct/152']);
+  const restored = createDialogState();
+  applyPersistedQualifyFilters(restored, {
+    filters: { shownLinks: ['https://colife.hk/tproduct/99[/url]'] },
+  });
+  assert.deepEqual(restored.shownLinks, ['https://colife.hk/tproduct/99']);
+  assert.equal(bucketEscalateReason('staff_pickup'), 'staff');
+  assert.equal(bucketEscalateReason('staff_message'), 'staff');
+  assert.equal(bucketEscalateReason('empty_reply'), 'rule');
 });
 
 test('postponed restore lifts notice flag after category already changed', () => {
