@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createDialogState } from '../lib/state.js';
 import {
   activateScenario,
+  scenarioForCategory,
   clampToOneQuestion,
   clampToMaxQuestions,
   enrichStateForLeave,
@@ -22,7 +23,7 @@ import {
   stripLeadingGreetingOpener,
 } from '../lib/scenarios.js';
 import { setApartmentsCache } from '../lib/catalog.js';
-import { buildUnitQuote, ensureUnitCatalogLookup, executeTool, handoffSearchGate } from '../lib/tools.js';
+import { buildUnitQuote, ensureUnitCatalogLookup, executeTool, handoffSearchGate, hasToolHandler } from '../lib/tools.js';
 import { unitFitsMoveIn } from '../lib/searchApartment.js';
 import { hydrateClientTranscript, hydrateClientTurn, installAskedQualifyFieldsTestHook, warmTestHandbooks } from './helpers.js';
 import { applyClientIntent } from '../lib/clientIntent.js';
@@ -110,6 +111,14 @@ test('robot template matches Colife Hong Kong manager', () => {
     ),
     true,
   );
+});
+
+test('scenarioForCategory maps an admin scenario key that is not in ROUTES', () => {
+  assert.equal(scenarioForCategory('student_housing', ['sharing', 'student_housing']), 'student_housing');
+  assert.equal(scenarioForCategory('student_housing', ['sharing']), null);
+  assert.equal(scenarioForCategory('target', ['sharing', 'target']), 'target');
+  assert.equal(scenarioForCategory('sharing', ['postponed']), null);
+  assert.equal(scenarioForCategory('sharing', ['sharing']), 'sharing');
 });
 
 test('activate_scenario blocks sharing when unit is confirmed', async () => {
@@ -406,6 +415,8 @@ test('postponed step6: нет keeps far date, да exits to main', () => {
   hydrateClientTurn(earlier, 'да', { postponedFromDate: '2027-04-19' });
   assert.equal(earlier.extras.postponedEarlierOk, true);
   assert.equal(earlier.activeScenario, null);
+  assert.equal(earlier.routingMoveInDate, null);
+  assert.equal(earlier.savedMoveInDate, null);
 });
 
 test('unit parser ignores stay fractions and dotted dates', () => {
@@ -474,9 +485,70 @@ test('bare greeting and RU type titles in prepareClientAnswer', () => {
     'Hello! Thank you for contacting Colife Hong Kong! 😊\n\nTo help you find the best accommodation, could you tell me your move-in date?',
   );
   assert.equal(stripLeadingGreetingOpener('Hello! To help you'), 'To help you');
+  assert.equal(stripLeadingGreetingOpener('Hi there! When would you like to move in?'), 'When would you like to move in?');
+  assert.equal(
+    stripLeadingGreetingOpener('Hello! I\'m your Colife Hong Kong assistant. To help you find the right apartment, could you please tell me your planned move-in date?'),
+    'To help you find the right apartment, could you please tell me your planned move-in date?',
+  );
+  assert.equal(
+    mergeOpeningGreeting(
+      'Hello! Thank you for contacting Colife Hong Kong! 😊',
+      'Hello! I\'m your Colife Hong Kong assistant. To help you find the right apartment, could you please tell me your planned move-in date and how long you intend to stay?',
+    ),
+    'Hello! Thank you for contacting Colife Hong Kong! 😊\n\nTo help you find the right apartment, could you please tell me your planned move-in date and how long you intend to stay?',
+  );
+  assert.equal(
+    mergeOpeningGreeting(
+      'Hello! Thank you for contacting Colife Hong Kong! 😊',
+      'Thank you for contacting Colife Hong Kong! When are you planning to move in?',
+    ),
+    'Hello! Thank you for contacting Colife Hong Kong! 😊\n\nWhen are you planning to move in?',
+  );
+  assert.equal(
+    mergeOpeningGreeting(
+      'Hello! Thank you for contacting Colife Hong Kong! 😊',
+      'Welcome to Colife Hong Kong! When are you planning to move in?',
+    ),
+    'Hello! Thank you for contacting Colife Hong Kong! 😊\n\nWhen are you planning to move in?',
+  );
+  assert.equal(
+    mergeOpeningGreeting(
+      'Hello! Thank you for contacting Colife Hong Kong! 😊',
+      'Hello! Thank you for contacting Colife Hong Kong! 😊 When are you planning to move in, and for how long?',
+    ),
+    'Hello! Thank you for contacting Colife Hong Kong! 😊 When are you planning to move in, and for how long?',
+  );
+  assert.equal(
+    mergeOpeningGreeting(
+      '你好！多謝聯絡 Colife Hong Kong！😊',
+      '你好！我哋提供香港島嘅公寓同房。請問你打算幾時入住？',
+    ),
+    '你好！多謝聯絡 Colife Hong Kong！😊\n\n我哋提供香港島嘅公寓同房。請問你打算幾時入住？',
+  );
+  assert.equal(
+    mergeOpeningGreeting(
+      '你好！多謝聯絡 Colife Hong Kong！😊',
+      '你好！我係 Colife 助手。請問你計劃幾時入住？',
+    ),
+    '你好！多謝聯絡 Colife Hong Kong！😊\n\n請問你計劃幾時入住？',
+  );
   assert.equal(
     mergeOpeningGreeting('Здравствуйте! Спасибо!', 'Здравствуйте! Подскажите дату заезда?'),
     'Здравствуйте! Спасибо!\n\nПодскажите дату заезда?',
+  );
+  assert.equal(
+    mergeOpeningGreeting(
+      'Здравствуйте! Спасибо, что обратились в Colife Hong Kong! 😊',
+      'Здравствуйте! Я ассистент Colife. Когда планируете заезд?',
+    ),
+    'Здравствуйте! Спасибо, что обратились в Colife Hong Kong! 😊\n\nКогда планируете заезд?',
+  );
+  assert.equal(
+    mergeOpeningGreeting(
+      'Hello! This is Colife Dubai manager.',
+      'Hello! This is Colife Dubai manager. When are you planning to move in?',
+    ),
+    'Hello! This is Colife Dubai manager. When are you planning to move in?',
   );
   const out = prepareClientAnswer(
     'Single Room in Kennedy Town looks good. Ensuite Room too?',
@@ -908,4 +980,14 @@ test('accepting the out-of-budget sharing ask switches to room search', () => {
   assert.equal(state.apartmentType, 'room');
   assert.deepEqual(state.types, [10, 11]);
   assert.equal(state.budget, 8000);
+});
+
+test('unknown admin tool without a handler is rejected', async () => {
+  assert.equal(hasToolHandler('make_answer'), true);
+  assert.equal(hasToolHandler('custom_lookup'), false);
+  const result = await executeTool(createDialogState(), 'custom_lookup', {}, {
+    pendingAnswers: [],
+    pendingHandoff: null,
+  });
+  assert.equal(result.error, 'tool_handler_missing:custom_lookup');
 });

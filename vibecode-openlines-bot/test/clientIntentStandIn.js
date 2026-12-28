@@ -19,7 +19,7 @@ export function clientIntentTestStandIn(text) {
     qualify_refusal: looksLikeQualifyRefusalStandIn(body),
     more_options: /\b(any other|more options?|other options?|more listings?|another option|next options?)\b/i.test(body)
       || /ещ[её]\s+вариант|друг(ие|ой)\s+вариант|больше\s+вариант/i.test(body),
-    all_options: /(?:show|send|see|list).{0,24}(?:all|every)|(?:all|every)\s+(?:available\s+)?(?:options?|listings?|apartments?|rooms?)|все\s+(?:вариант|объявлен)|全部(?:選擇|房源|單位)/iu.test(body),
+    all_options: /(?:show|send|see|list).{0,24}(?:all|every)|(?:all|every)(?:\s+\w+){0,2}\s+(?:available\s+)?(?:options?|listings?|apartments?|rooms?)|все\s+(?:вариант|объявлен)|全部(?:選擇|房源|單位)/iu.test(body),
     area_flexible: /б[еэ]?з\s*разниц|без\s*разницы|любой\s*район|район\s*не\s*важен|смен\p{L}*\s+район|друг(ой|ие)\s+район|area\s*(doesn'?t|does\s*not)\s*matter|any\s*area|no\s*area\s*preference|change\s+(the\s+)?area|another\s+area|other\s+area|different\s+area/iu.test(body),
     image_mention: looksLikeImageMentionStandIn(body),
     greeting_only: /^(hi|hello|hey|привет|здравствуй(?:те)?|добр(?:ый|ое|ого)\s+(?:дн[яь]|вечер|утро)|good\s+(?:morning|afternoon|evening)|你好|哈囉|早晨)(?:\s+there)?[\s!.🙂😊👋]*$/iu.test(body.trim())

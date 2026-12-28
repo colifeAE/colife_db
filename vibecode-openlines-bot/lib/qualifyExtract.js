@@ -1,8 +1,9 @@
 import { chatCompletions } from './vibe.js';
-import { matchAreasInText } from './handbook.js';
+import { areaDirectory, areaMentionSupported, matchAreasInText, resolveHandbookArea } from './handbook.js';
 import {
   calendarMoveInDate,
   convertStatedBudget,
+  extractStayUntilPeriod,
   extractStayWindow,
   statedBudgetCurrency,
   UNLIMITED_BUDGET,
@@ -34,7 +35,7 @@ let allOptionsConfirmHook = null;
 /** @type {((input: { text: string }) => Promise<object|null>|object|null)|null} */
 let bookingConfirmHook = null;
 
-/** @type {((input: { text: string }) => Promise<object|null>|object|null)|null} */
+/** @type {((input: { text: string, previousBotText?: string|null }) => Promise<object|null>|object|null)|null} */
 let moreOptionsConfirmHook = null;
 
 /** @type {((input: { text: string, previousBotText?: string|null }) => Promise<object|null>|object|null)|null} */
@@ -76,8 +77,14 @@ let offerRejectReasonConfirmHook = null;
 /** @type {((input: { text: string, previousBotText?: string|null }) => Promise<object|null>|object|null)|null} */
 let housingRoomConfirmHook = null;
 
+/** @type {((input: { text: string, previousBotText?: string|null, claimed?: number|null }) => Promise<object|null>|object|null)|null} */
+let guestsConfirmHook = null;
+
 /** @type {((input: { text: string, previousBotText?: string|null }) => Promise<object|null>|object|null)|null} */
 let wholeApartmentConfirmHook = null;
+
+/** @type {((input: { text: string, previousBotText?: string|null }) => Promise<object|null>|object|null)|null} */
+let housingBothConfirmHook = null;
 
 /** @type {((input: { text: string, previousBotText?: string|null }) => Promise<object|null>|object|null)|null} */
 let qualifyRefusalConfirmHook = null;
@@ -146,7 +153,7 @@ export function setBookingConfirmTestHook(hook) {
 }
 
 /**
- * @param {((input: { text: string }) => Promise<object|null>|object|null)|null} hook
+ * @param {((input: { text: string, previousBotText?: string|null }) => Promise<object|null>|object|null)|null} hook
  * @returns {void}
  */
 export function setMoreOptionsConfirmTestHook(hook) {
@@ -258,11 +265,27 @@ export function setHousingRoomConfirmTestHook(hook) {
 }
 
 /**
+ * @param {((input: { text: string, previousBotText?: string|null, claimed?: number|null }) => Promise<object|null>|object|null)|null} hook
+ * @returns {void}
+ */
+export function setGuestsConfirmTestHook(hook) {
+  guestsConfirmHook = hook;
+}
+
+/**
  * @param {((input: { text: string, previousBotText?: string|null }) => Promise<object|null>|object|null)|null} hook
  * @returns {void}
  */
 export function setWholeApartmentConfirmTestHook(hook) {
   wholeApartmentConfirmHook = hook;
+}
+
+/**
+ * @param {((input: { text: string, previousBotText?: string|null }) => Promise<object|null>|object|null)|null} hook
+ * @returns {void}
+ */
+export function setHousingBothConfirmTestHook(hook) {
+  housingBothConfirmHook = hook;
 }
 
 /**
@@ -388,6 +411,57 @@ function validatedClientAmount(text, rawAmount) {
   if (amount >= 2000 && amount <= 2100 && !clientMarkedBudget(text)) return null;
   if (!clientTextHasAmount(text, amount)) return null;
   return Math.round(amount);
+}
+
+/**
+ * Bare advertised amount such as "9400 hkd".
+ *
+ * @param {string} text
+ * @returns {number|null}
+ */
+function amountFromBareMoneyText(text) {
+  const raw = String(text || '').trim();
+  if (!/^(?:hkd|hk\$|\$)?\s*\d{3,6}(?:[.,]\d+)?\s*(?:hkd|hk\$|\$)?$/i.test(raw.replace(/,/g, ''))) {
+    return null;
+  }
+  const hit = raw.replace(/,/g, '').match(/(\d{3,6}(?:\.\d+)?)/);
+  if (!hit) return null;
+  const amount = Math.round(Number(hit[1]));
+  return Number.isFinite(amount) ? amount : null;
+}
+
+/**
+ * True when the client named a catalog starting price, not a specific listing.
+ *
+ * @param {string} text
+ * @returns {boolean}
+ */
+function catalogStartingFromAmount(text) {
+  const t = String(text || '');
+  const hit = t.match(/\b(?:apartments?|units?|rooms?|studios?|listings?|properties)\s+from\s+(?:hkd|hk\$|\$)?\s*([\d,]+)/i)
+    || t.match(/\bfrom\s+(?:hkd|hk\$|\$)\s*([\d,]+)/i)
+    || t.match(/\bfrom\s+([\d,]+)\s*(?:hkd|hk\$)/i)
+    || t.match(/從\s*([\d,]+)/)
+    || t.match(/от\s+([\d,]+)\s*(?:hkd|гонконг)/i);
+  if (!hit) return false;
+  const amount = Number(String(hit[1] || '').replace(/,/g, ''));
+  return Number.isFinite(amount) && amount >= 1000;
+}
+
+/**
+ * Amount-only reply after a listing or unit-detail question is a listing price.
+ *
+ * @param {string} text
+ * @param {{ previousBotText?: string|null, previousClientText?: string|null }} [opts]
+ * @returns {boolean}
+ */
+function listingAmountFollowup(text, opts = {}) {
+  if (amountFromBareMoneyText(text) == null) return false;
+  const previousBot = String(opts.previousBotText || '');
+  if (/\b(?:budget|бюджет)\b/i.test(previousBot) || /預算|预算/.test(previousBot)) return false;
+  const previous = `${previousBot}\n${String(opts.previousClientText || '')}`;
+  return /\b(?:sq\.?\s*ft|square|washroom|bathroom|listing|posting|unit|apartment)\b/i.test(previous)
+    || /面積|呎|廁|單位|公寓/.test(previous);
 }
 
 /**
@@ -531,7 +605,14 @@ function residentsFromGuests(guests) {
  *
  * @param {string} text
  * @param {object|null|undefined} raw
- * @param {{ botId?: number|null, portalId?: number|null, shortTermNoticeSent?: boolean }} [opts]
+ * @param {{
+ *   botId?: number|null,
+ *   portalId?: number|null,
+ *   shortTermNoticeSent?: boolean,
+ *   previousDate?: string|null,
+ *   previousBotText?: string|null,
+ *   previousClientText?: string|null,
+ * }} [opts]
  * @returns {Omit<QualifyExtractResult, 'moveInDate'|'moveInWindowEnd'|'credits'>}
  */
 export function validateClientQualifyExtract(text, raw, opts = {}) {
@@ -554,12 +635,26 @@ export function validateClientQualifyExtract(text, raw, opts = {}) {
     clientIntent: emptyClientIntent(),
   };
   result.listingPrice = validatedClientAmount(text, payload.listing_price ?? payload.listingPrice);
-  if (payload.unlimited_budget === true || payload.unlimitedBudget === true) {
+  if (catalogStartingFromAmount(text)) {
+    result.listingPrice = null;
+  }
+  if (listingAmountFollowup(text, opts) && !catalogStartingFromAmount(text)) {
+    const listed = validatedClientAmount(text, amountFromBareMoneyText(text));
+    if (listed != null) {
+      result.listingPrice = listed;
+      result.budget = null;
+      result.budgetCurrency = statedBudgetCurrency(text);
+    }
+  } else if (payload.unlimited_budget === true || payload.unlimitedBudget === true) {
     result.unlimitedBudget = true;
     result.budget = UNLIMITED_BUDGET;
   } else {
     const amount = validatedClientAmount(text, payload.budget);
-    if (amount != null && amount !== result.listingPrice) {
+    if (
+      amount != null
+      && amount !== result.listingPrice
+      && !(catalogStartingFromAmount(text) && !/\b(?:budget|бюджет)\b/i.test(text) && !/預算|预算/.test(text))
+    ) {
       const modelCurrency = String(payload.budget_currency || payload.budgetCurrency || '').toUpperCase();
       const textCurrency = statedBudgetCurrency(text);
       const currency = textCurrency
@@ -575,6 +670,9 @@ export function validateClientQualifyExtract(text, raw, opts = {}) {
     const stayWindow = extractStayWindow(text);
     if (stayWindow && clientPeriodAllowed(text, stayWindow.period)) {
       result.periodMonths = stayWindow.period;
+    } else {
+      const stayUntil = extractStayUntilPeriod(text, opts.previousDate);
+      if (stayUntil) result.periodMonths = stayUntil;
     }
   }
   const types = normalizeQualifyTypes(payload.types);
@@ -596,10 +694,22 @@ export function validateClientQualifyExtract(text, raw, opts = {}) {
       result.wholeApartment = true;
     }
   }
-  const namedAreas = matchAreasInText(text, opts.botId ?? null, opts.portalId ?? null);
-  if (namedAreas.length) {
-    result.area = namedAreas.map(String);
+  const botId = opts.botId ?? null;
+  const portalId = opts.portalId ?? null;
+  /** @type {string[]} */
+  const namedAreas = [];
+  const pushArea = (value) => {
+    const name = String(value || '').trim();
+    if (!name) return;
+    if (!namedAreas.some((row) => row.toLowerCase() === name.toLowerCase())) namedAreas.push(name);
+  };
+  const modelAreas = Array.isArray(payload.area) ? payload.area : [];
+  for (const item of modelAreas) {
+    const canonical = resolveHandbookArea(item, botId, portalId);
+    if (canonical && areaMentionSupported(text, canonical, botId, portalId)) pushArea(canonical);
   }
+  for (const item of matchAreasInText(text, botId, portalId)) pushArea(item);
+  if (namedAreas.length) result.area = namedAreas;
   const residents = String(payload.residents || '').toLowerCase();
   if (ALLOWED_RESIDENTS.has(residents)) {
     result.residents = residents;
@@ -623,6 +733,7 @@ export function validateClientQualifyExtract(text, raw, opts = {}) {
     ? payload.client_intent
     : (payload.clientIntent && typeof payload.clientIntent === 'object' ? payload.clientIntent : payload);
   result.clientIntent = normalizeClientIntent(intentSource);
+  result.clientIntent.kbQuestion = null;
   if (
     result.clientIntent.qualifyRefusal
     && (
@@ -653,6 +764,12 @@ export function validateClientQualifyExtract(text, raw, opts = {}) {
 export function applyClientQualifyExtract(state, extracted) {
   if (!state || !extracted) return;
   state.extras = state.extras || {};
+  const rentalLocked = state.extras.leadIntent === 'rental'
+    || Boolean(state.routingMoveInDate || state.savedMoveInDate)
+    || Number(state.budget) > 0
+    || Number(state.period) > 0
+    || Boolean(state.apartmentType)
+    || (Array.isArray(state.shownLinks) && state.shownLinks.length > 0);
   if (extracted.unlimitedBudget) {
     state.budget = UNLIMITED_BUDGET;
   } else if (extracted.budget != null && Number(extracted.budget) > 0) {
@@ -714,12 +831,6 @@ export function applyClientQualifyExtract(state, extracted) {
   }
   if (extracted.leadIntent) {
     const nextIntent = String(extracted.leadIntent);
-    const rentalLocked = state.extras.leadIntent === 'rental'
-      || Boolean(state.routingMoveInDate || state.savedMoveInDate)
-      || Number(state.budget) > 0
-      || Number(state.period) > 0
-      || Boolean(state.apartmentType)
-      || (Array.isArray(state.shownLinks) && state.shownLinks.length > 0);
     if (!(nextIntent === 'non_target' && rentalLocked)) {
       state.extras.leadIntent = nextIntent;
     }
@@ -733,11 +844,11 @@ export function applyClientQualifyExtract(state, extracted) {
       || state.category === 'short_term'
     )
   ) {
-    state.period = 1;
+    if (!(Number(state.period) >= 1)) state.period = 1;
     state.extras.shortTermAccepted = true;
   }
   if (extracted.clientIntent) {
-    applyClientIntent(state, extracted.clientIntent);
+    applyClientIntent(state, { ...extracted.clientIntent, kbQuestion: null });
   }
 }
 
@@ -880,6 +991,27 @@ function qualifyExtractFewShots(today) {
         budget_currency: null,
         unlimited_budget: false,
         listing_price: 8900,
+        period_months: null,
+        types: [],
+        housing_both: false,
+        area: [],
+        residents: null,
+        guests: null,
+        lead_intent: null,
+      }),
+    },
+    {
+      role: 'user',
+      content: 'apartments from 8,400hkd I am moving on February 13',
+    },
+    {
+      role: 'assistant',
+      content: JSON.stringify({
+        move_in_date: null,
+        budget: null,
+        budget_currency: null,
+        unlimited_budget: false,
+        listing_price: null,
         period_months: null,
         types: [],
         housing_both: false,
@@ -1140,6 +1272,29 @@ function qualifyExtractFewShots(today) {
         guests: null,
         lead_intent: 'rental',
         kb_question: 'long_stay',
+      }),
+    },
+    {
+      role: 'user',
+      content: 'Are there full apartments available or just rooms?',
+    },
+    {
+      role: 'assistant',
+      content: JSON.stringify({
+        move_in_date: null,
+        budget: null,
+        budget_currency: null,
+        unlimited_budget: false,
+        listing_price: null,
+        period_months: null,
+        types: [],
+        housing_both: false,
+        housing_room: false,
+        whole_apartment: false,
+        area: [],
+        residents: null,
+        guests: null,
+        lead_intent: 'rental',
       }),
     },
     {
@@ -1414,6 +1569,7 @@ export async function confirmClientAllOptions(input) {
  *   apiKey?: string|null,
  *   model?: string|null,
  *   text: string,
+ *   previousBotText?: string|null,
  * }} input
  * @returns {Promise<{ moreOptions: boolean, credits: number }>}
  */
@@ -1421,7 +1577,10 @@ export async function confirmClientMoreOptions(input) {
   const text = String(input?.text || '').trim();
   if (!text) return { moreOptions: false, credits: 0 };
   if (moreOptionsConfirmHook) {
-    const hooked = await moreOptionsConfirmHook({ text });
+    const hooked = await moreOptionsConfirmHook({
+      text,
+      previousBotText: input.previousBotText || null,
+    });
     const payload = hooked && typeof hooked === 'object' ? hooked : {};
     return {
       moreOptions: payload.more_options === true || payload.moreOptions === true,
@@ -1433,6 +1592,7 @@ export async function confirmClientMoreOptions(input) {
   if (!apiKey || !model) {
     throw new Error('more_options_confirm_config_missing');
   }
+  const previousBotText = String(input?.previousBotText || '').trim();
   const completion = await chatCompletions(apiKey, {
     model,
     temperature: 0,
@@ -1445,6 +1605,7 @@ export async function confirmClientMoreOptions(input) {
           'more_options is true only when the client asks for more, other, or next options.',
           'Asking whether any option exists within the saved budget is false.',
           'A price, sharing, or availability question about shown options is false.',
+          previousBotText ? `Previous bot message: ${previousBotText}` : 'No previous bot message.',
         ].join(' '),
       },
       {
@@ -1673,13 +1834,15 @@ export async function confirmClientWantsOperator(input) {
     system: [
       'Classify whether this client message asks for a human, manager, or operator.',
       'Return JSON only with key wants_operator.',
-      'wants_operator is true when the client asks to speak with a person, manager, or operator, or asks whether they are talking to a real person rather than a bot.',
+      'wants_operator is true when the client asks to speak with a person, manager, or operator, asks whether they are talking to a real person rather than a bot, asks to be contacted later and leaves a phone number, or agrees to the previous bot offer to connect a specialist.',
       'A viewing request or a question about a unit is false unless they also ask to talk to a human.',
     ],
     shots: [
       { role: 'user', content: 'Interested in unit 42.2' },
       { role: 'assistant', content: '{"wants_operator":false}' },
       { role: 'user', content: 'Can I speak to a manager?' },
+      { role: 'assistant', content: '{"wants_operator":true}' },
+      { role: 'user', content: '飞机要起飞了，落地联系，69160792，加我' },
       { role: 'assistant', content: '{"wants_operator":true}' },
     ],
   });
@@ -1789,9 +1952,9 @@ export async function confirmClientOfferReject(input) {
     missingError: 'offer_reject_confirm_config_missing',
     invalidError: 'offer_reject_confirm_invalid_payload',
     system: [
-      'Classify whether this client message refuses the shown catalog options and still wants other options.',
+      'Classify whether this client message refuses the shown catalog options.',
       'Return JSON only with key offer_reject.',
-      'offer_reject is true only when the client refuses the shown options and still wants other options.',
+      'offer_reject is true when the client refuses the shown options, including a price or budget refusal.',
       'A price, sharing, or availability question about a shown option is false.',
       'A question whether private options exist in the saved budget is false.',
       'Ending the conversation is false.',
@@ -2187,6 +2350,74 @@ export async function confirmClientHousingRoom(input) {
 }
 
 /**
+ * Confirm how many people will occupy the requested stay.
+ *
+ * @param {{
+ *   apiKey?: string|null,
+ *   model?: string|null,
+ *   text: string,
+ *   previousBotText?: string|null,
+ *   claimed?: number|null,
+ * }} input
+ * @returns {Promise<{ guests: number|null, credits: number }>}
+ */
+export async function confirmClientGuests(input) {
+  const text = String(input?.text || '').trim();
+  if (!text) return { guests: null, credits: 0 };
+  if (guestsConfirmHook) {
+    const hooked = await guestsConfirmHook({
+      text,
+      previousBotText: input.previousBotText || null,
+      claimed: input.claimed ?? null,
+    });
+    const payload = hooked && typeof hooked === 'object' ? hooked : {};
+    const guests = Number(payload.guests);
+    return {
+      guests: Number.isInteger(guests) && guests >= 1 && guests <= 20 ? guests : null,
+      credits: 0,
+    };
+  }
+  const apiKey = String(input?.apiKey || '').trim();
+  const model = String(input?.model || '').trim();
+  if (!apiKey || !model) {
+    throw new Error('guests_confirm_config_missing');
+  }
+  const previousBotText = String(input?.previousBotText || '').trim();
+  const completion = await chatCompletions(apiKey, {
+    model,
+    temperature: 0,
+    messages: [
+      {
+        role: 'system',
+        content: [
+          'Count how many people will occupy the requested stay.',
+          'Return JSON only with key guests.',
+          'guests is an integer from 1 to 20, or null if this message does not name who will stay.',
+          'Count only people who will live there for the requested stay. Later arrivals after that stay are not included.',
+          previousBotText ? `Previous bot message: ${previousBotText}` : 'No previous bot message.',
+        ].join(' '),
+      },
+      { role: 'user', content: 'My friend and I are looking for a room' },
+      { role: 'assistant', content: '{"guests":2}' },
+      { role: 'user', content: 'I will stay first, my family arrives after I leave' },
+      { role: 'assistant', content: '{"guests":1}' },
+      { role: 'user', content: text },
+    ],
+  });
+  const usage = completion?.usage || {};
+  const credits = Number(usage.total_tokens || usage.prompt_tokens || 0) / 1000;
+  const parsed = parseQualifyExtractPayload(completionText(completion?.choices?.[0]?.message?.content));
+  if (!parsed || !Object.prototype.hasOwnProperty.call(parsed, 'guests')) {
+    throw new Error('guests_confirm_invalid_payload');
+  }
+  const guests = Number(parsed.guests);
+  return {
+    guests: Number.isInteger(guests) && guests >= 1 && guests <= 20 ? guests : null,
+    credits: Number.isFinite(credits) ? credits : 0,
+  };
+}
+
+/**
  * Confirm a claimed request for a whole apartment.
  *
  * @param {{
@@ -2225,6 +2456,44 @@ export async function confirmClientWholeApartment(input) {
 }
 
 /**
+ * Confirm a claimed request for both a whole apartment and a room.
+ *
+ * @param {{
+ *   apiKey?: string|null,
+ *   model?: string|null,
+ *   text: string,
+ *   previousBotText?: string|null,
+ * }} input
+ * @returns {Promise<{ housingBoth: boolean, credits: number }>}
+ */
+export async function confirmClientHousingBoth(input) {
+  const confirmed = await confirmClaimedBoolean({
+    hook: housingBothConfirmHook,
+    apiKey: input?.apiKey,
+    model: input?.model,
+    text: input?.text,
+    previousBotText: input?.previousBotText,
+    key: 'housing_both',
+    camel: 'housingBoth',
+    missingError: 'housing_both_confirm_config_missing',
+    invalidError: 'housing_both_confirm_invalid_payload',
+    system: [
+      'Classify whether this client message asks to consider both a whole apartment and a room.',
+      'Return JSON only with key housing_both.',
+      'housing_both is true only when the client wants both housing types, not only one of them.',
+      'A question whether apartments, rooms, or both are available is false.',
+    ],
+    shots: [
+      { role: 'user', content: 'Are there full apartments available or just rooms?' },
+      { role: 'assistant', content: '{"housing_both":false}' },
+      { role: 'user', content: 'Apartment and room too' },
+      { role: 'assistant', content: '{"housing_both":true}' },
+    ],
+  });
+  return { housingBoth: confirmed.value, credits: confirmed.credits };
+}
+
+/**
  * Confirm a claimed refusal to name a still-missing qualify field.
  *
  * @param {{
@@ -2251,12 +2520,15 @@ export async function confirmClientQualifyRefusal(input) {
       'Return JSON only with key qualify_refusal.',
       'qualify_refusal is true only when the client refuses to give a still-missing field, such as I do not know or I will not say.',
       'Saying they do not know the exact date, asking a question, or giving another rental detail is false.',
+      'Not knowing a listing name, unit number, or apartment after a photo or file is false.',
     ],
     shots: [
       { role: 'user', content: 'I do not know the exact date yet' },
       { role: 'assistant', content: '{"qualify_refusal":false}' },
       { role: 'user', content: 'I will not say my budget' },
       { role: 'assistant', content: '{"qualify_refusal":true}' },
+      { role: 'user', content: "I don't know it" },
+      { role: 'assistant', content: '{"qualify_refusal":false}' },
     ],
   });
   return { qualifyRefusal: confirmed.value, credits: confirmed.credits };
@@ -2385,6 +2657,7 @@ export async function confirmClientAreaFlexible(input) {
  *   text: string,
  *   previousDate?: string|null,
  *   previousBotText?: string|null,
+ *   previousClientText?: string|null,
  *   shortTermNoticeSent?: boolean,
  *   botId?: number|null,
  *   portalId?: number|null,
@@ -2395,14 +2668,22 @@ export async function extractClientQualify(input) {
   const text = String(input?.text || '').trim();
   const previousDate = input?.previousDate ? String(input.previousDate) : null;
   const previousBotText = String(input?.previousBotText || '').trim();
+  const previousClientText = String(input?.previousClientText || '').trim();
   const shortTermNoticeSent = Boolean(input?.shortTermNoticeSent);
   const today = todayIso();
   const opts = {
     botId: input?.botId ?? null,
     portalId: input?.portalId ?? null,
     shortTermNoticeSent,
+    previousDate,
+    previousBotText,
+    previousClientText,
   };
   if (!text) return emptyQualifyExtract();
+  const areaBook = areaDirectory(opts.botId, opts.portalId);
+  const handbookAreaNames = [...new Set(
+    areaBook.names.map((name) => areaBook.aliases[String(name).toLowerCase()] || name),
+  )].join(', ');
   if (qualifyHook) {
     return finalizeQualifyHook(
       await qualifyHook({ text, today, previousDate, previousBotText, shortTermNoticeSent }),
@@ -2426,7 +2707,7 @@ export async function extractClientQualify(input) {
             : 'The bot has not asked the 30-day minimum yet.',
           'Return JSON only with keys move_in_date, budget, budget_currency, unlimited_budget, listing_price, period_months, types, housing_both, housing_room, whole_apartment, area, residents, guests, lead_intent, short_term_accept, wants_operator, wants_booking, wants_end, offer_reject, offer_reject_reason, affirmative, negative, qualify_refusal, more_options, all_options, area_flexible, image_mention, greeting_only, language_switch, kb_question, flex_accept, flex_reject, sharing_accept.',
           'Use null, false, or [] when this message does not name that slot. Do not invent unnamed values.',
-          'Boolean intent flags are true only when this message means that, in any language or phrasing. wants_operator is a request for a human, manager, or operator. wants_booking is viewing, booking, or taking a unit. Naming a unit, asking for more info, saying interested in a unit, or saying I want unit 42.2 with a move-in date is not wants_booking. Quoted or forwarded support-team text that asks the client about a viewing is not wants_booking. wants_end is true when the client ends the conversation, including thanks and no need, goodbye, or not interested after seeing options. Saying they will look first is not wants_end. offer_reject is refusing the shown options and still wanting other options. A price question about a shown option is not offer_reject. A question whether private options exist in the saved budget is not offer_reject. offer_reject_reason is true when that refusal names price, area, type, size, or another reason. affirmative is agreement with the previous bot question. negative is refusal of that question. qualify_refusal is refusing to name a still-missing qualify field, such as I do not know, not I do not know the exact date. more_options asks for the next options. all_options asks to see all matching listings or every available option. Saying the client will check, look at, or review the shown options is not all_options. area_flexible says the area does not matter or should change. image_mention says the client already sent a photo the bot cannot see; asking the bot to send a picture is false. greeting_only is a greeting with no rental details. language_switch is en, ru, or yue only when the client asks to change reply language, otherwise null. kb_question is long_stay only when this message asks whether a long-term stay is allowed, or whether they can stay long-term or for a year. A question about the minimum stay, the shortest stay, or whether a short stay such as 2 weeks is allowed is not kb_question. kb_question is whatsapp only when this message asks for WhatsApp or another phone contact. kb_question is discount only when this message asks about a discount or promo. A question about bathroom, sharing, location, pets, furniture, or another amenity is not kb_question. A statement that the client wants a long-term stay is the stay length, not kb_question. flex_accept agrees to a shown alternative stay, date, type, or budget. flex_reject refuses that alternative. sharing_accept agrees to consider a coliving room.',
+          'Boolean intent flags are true only when this message means that, in any language or phrasing. wants_operator is a request for a human, manager, or operator, including asking to be contacted later, adding a phone number after a flight, or agreeing to the previous bot offer to connect a specialist. wants_booking is viewing, booking, or taking a unit. Naming a unit, asking for more info, saying interested in a unit, or saying I want unit 42.2 with a move-in date is not wants_booking. Quoted or forwarded support-team text that asks the client about a viewing is not wants_booking. wants_end is true when the client ends the conversation, including thanks and no need, goodbye, or not interested after seeing options. Saying they will look first is not wants_end. offer_reject is refusing the shown options, including saying the shown price is too high or out of budget. A price question about a shown option is not offer_reject. A question whether private options exist in the saved budget is not offer_reject. offer_reject_reason is true when that refusal names price, area, type, size, or another reason. affirmative is agreement with the previous bot question. negative is refusal of that question. qualify_refusal is refusing to name a still-missing qualify field, such as I do not know, not I do not know the exact date. more_options asks for the next options. all_options asks to see all matching listings or every available option. Saying the client will check, look at, or review the shown options is not all_options. area_flexible says the area does not matter or should change. image_mention says the client already sent a photo the bot cannot see; asking the bot to send a picture is false. greeting_only is a greeting with no rental details. language_switch is en, ru, or yue only when the client asks to change reply language, otherwise null. kb_question is long_stay only when this message asks whether a long-term stay is allowed, or whether they can stay long-term or for a year. A question about the minimum stay, the shortest stay, or whether a short stay such as 2 weeks is allowed is not kb_question. kb_question is whatsapp only when this message asks for WhatsApp or another phone contact. kb_question is discount only when this message asks about a discount or promo. A question about bathroom, sharing, location, pets, furniture, or another amenity is not kb_question. A statement that the client wants a long-term stay is the stay length, not kb_question. flex_accept agrees to a shown alternative stay, date, type, or budget. flex_reject refuses that alternative. sharing_accept agrees to consider a coliving room.',
           'A named day and month is a move-in date. If no year is written and that day already passed this year, still return this year\'s calendar day; runtime will move it to the next upcoming date.',
           'If the client wrote a year, including a two-digit year such as 20th Dec 26 or 20/12/26, keep that year. If that explicit-year date is already past, return null.',
           'Dotted dates are day/month: 20.12.2026 is 20 December 2026. Slash dates keep day/month only when one part cannot be a month: 20/12/2026 is 20 December 2026, 12/20/2026 is 20 December 2026. If both slash parts are 12 or less and different, such as 01/10/2027 or 10/01/2027, return null.',
@@ -2434,19 +2715,20 @@ export async function extractClientQualify(input) {
           'Chinese dates such as 十二月二十日 or 1月15日 are named move-in days.',
           'A named weekday with this or next is the next occurrence of that weekday, including next week if this week\'s day already passed. A bare weekday without this or next is null.',
           'A client budget plus a named day, such as 15k from 1 Feb, is still a move-in date. Apartment availability is not. A listing or host caption such as immediate availability, Hi Kate, or Christmas next to availability is apartment availability, not the client move-in.',
-          'Christmas or around Christmas: 25 December, but only when the client is naming their own move-in. Christmas Eve: 24 December. New Year: 1 January. before Christmas: null.',
+          'Christmas or around Christmas: 25 December, but only when the client is naming their own move-in. If the message says ASAP, immediately, or as soon as possible, return today even when Christmas is also written. Christmas Eve: 24 December. New Year: 1 January. before Christmas: null.',
           'Around or approximately a named day still uses that named day. Around or approximately a named month without a day, such as around April next year, is null. Use the start date of a stay range for both routing and search.',
-          'End of a named month, конец месяца, в конце месяца, EOY, or end of year: last day of that month or 31 December. Beginning, first week, 1st week, anytime, in, from, starting, or a bare month name without a day: the 1st. Next month: the 1st of the following month.',
+          'End of a named month, конец месяца, в конце месяца, EOY, or end of year: last day of that month or 31 December. Beginning, anytime, in, from, starting, or a bare month name without a day: the 1st. A range of named months without a day, such as July or August 2027, is the 1st of the first named month. Next month: the 1st of the following month. First, 1st, second, 2nd, third, 3rd, fourth, 4th, or last week of a named month: the first day of that week.',
           'Early or ранний named month without a day: the 1st of that month. Mid, middle, or середина: the 10th. Late or поздний: the 20th. During a named month without a day: null. Q1 or a quarter without a day: null. next week, this weekend, soon, after New Year, after Christmas: null.',
           previousDate
             ? 'If the client names only a day, use the saved month, not the current month. Keep that saved month when the day is still today or later. Use the month after the saved month only when that day in the saved month has already passed.'
             : 'A day without a month and no saved move-in date: null.',
-          'Discount deadlines, promo windows, checkout dates, I leave on, leaving, moving out, lease end, visa expiry, and apartment availability dates are not move-in. A discount question is not a move-in even if it mentions the end of a month.',
+          'Discount deadlines, promo windows, checkout dates, until or till a named month, I leave on, leaving, moving out, lease end, visa expiry, and apartment availability dates are not move-in. A discount question is not a move-in even if it mentions the end of a month. A stay-until date does not replace a previously saved move-in.',
           'budget is the monthly amount the client is ready to pay, as a number. 15k is 15000. For a range use the high end. unlimited_budget true only if the client said the budget is unlimited. budget_currency is HKD, AED, or USD only when named, otherwise null. Years 2000-2100 are not a budget unless marked as money.',
-          'listing_price is the advertised or asked unit price, as a number, when the client is asking about that listing rather than stating their own budget. 15k is 15000. A listing or property price is not the client budget unless they say it is their budget. Asking whether a named listing price is still available is listing_price, not budget. After options are shown, asking whether a shown monthly price is 22000 or 23900 is listing_price, not a new client budget. Restating or asking about the client monthly amount, such as 8000 or less or $8000 per month, is budget, not listing_price. If the same amount is both, put it in listing_price and leave budget null.',
+          'listing_price is the advertised or asked unit price, as a number, when the client is asking about that listing rather than stating their own budget. 15k is 15000. A listing or property price is not the client budget unless they say it is their budget. Asking whether a named listing price is still available is listing_price, not budget. After options are shown, asking whether a shown monthly price is 22000 or 23900 is listing_price, not a new client budget. A starting catalog amount such as apartments from 8400 or from 8,400 HKD is neither listing_price nor the client budget. Restating or asking about the client monthly amount, such as 8000 or less or $8000 per month, is budget, not listing_price. If the same amount is both, put it in listing_price and leave budget null.',
           'period_months is the stay length. 2 weeks is 0.5. weekly, per week, or less than a month is under 1, for example 0.25 or 0.5. A stay range such as 26th of Dec to Jan 4th is the length of that range in months, under 1 when it is shorter than 30 days. a year is 12. 一年 or 一年以上 is 12. A long-term apartment, long stay, long-term rent, 長租, or долгосрочная аренда without a shorter named stay is 12. A question whether long stay is allowed is not the client stay length. in N months as a move-in delay is not a stay length. A deposit length such as 1 month deposit is not a stay length. next year in a move-in phrase is not a stay length.',
-          'types uses 0 studio, 1 one-bedroom, 2 two-bedroom, 3 three-bedroom, 10 single room, 11 ensuite. housing_both true only if the client asked for apartment and room. housing_room true if the client wants a room, including when no bedroom or sharing code is named. A question whether a shown place has a shared living room or bathroom is not housing_room. whole_apartment true if the client wants a whole apartment or flat. A question whether private apartments exist in a budget is not whole_apartment.',
-          'area is only a district the client named. residents is alone, couple, family, or friends. guests is the people count.',
+          'types uses 0 studio, 1 one-bedroom, 2 two-bedroom, 3 three-bedroom, 10 single room, 11 ensuite. housing_both true only if the client asked for apartment and room. A question whether apartments, rooms, or both are available is not housing_both, housing_room, whole_apartment, or types. housing_room true if the client wants a room, including when no bedroom or sharing code is named. A question whether a shown place has a shared living room or bathroom is not housing_room. whole_apartment true if the client wants a whole apartment or flat. A question whether private apartments exist in a budget is not whole_apartment.',
+          `area is only a district the client named. Return canonical handbook names: ${handbookAreaNames}. Map typos, missing letters, and short forms to those names. If the client did not name a district, return [].`,
+          'residents is alone, couple, family, or friends. guests is the people who will occupy the requested stay, not later arrivals.',
           'lead_intent is rental, tenant, recruiting, corporate, or non_target. tenant is only when this client is a current resident writing about their own stay, repair, move-out, or renewal. Quoted or forwarded support-team text, a repair of a listing, or a viewing request is rental, not tenant. recruiting is a job or vacancy request. corporate is company or staff housing. non_target is partnership, cooperation, or another non-rental request. A WhatsApp, phone, Instagram, viewing, discount, or long-stay question is rental, not non_target. Otherwise rental. short_term_accept true only if the bot already asked the 30-day minimum and the client agrees, including yes, yes I am, ok, or 30 days is fine. Do not invent unnamed slots.',
         ].join(' '),
       },
@@ -2469,11 +2751,6 @@ export async function extractClientQualify(input) {
   );
   const qualify = validateClientQualifyExtract(text, parsed, opts);
   let creditsTotal = Number.isFinite(credits) ? credits : 0;
-  if (qualify.clientIntent.kbQuestion) {
-    const confirmed = await confirmClientKbQuestion({ apiKey: input.apiKey, model: input.model, text });
-    creditsTotal += confirmed.credits;
-    applyConfirmedKbQuestion(qualify, confirmed);
-  }
   if (qualify.clientIntent.allOptions) {
     const confirmed = await confirmClientAllOptions({ apiKey: input.apiKey, model: input.model, text });
     creditsTotal += confirmed.credits;
@@ -2483,7 +2760,12 @@ export async function extractClientQualify(input) {
     }
   }
   if (qualify.clientIntent.moreOptions) {
-    const confirmed = await confirmClientMoreOptions({ apiKey: input.apiKey, model: input.model, text });
+    const confirmed = await confirmClientMoreOptions({
+      apiKey: input.apiKey,
+      model: input.model,
+      text,
+      previousBotText,
+    });
     creditsTotal += confirmed.credits;
     if (!confirmed.moreOptions) {
       console.error('ol-bot more_options confirm mismatch', { text });
@@ -2610,6 +2892,24 @@ export async function extractClientQualify(input) {
       qualify.types = qualify.types.filter((code) => code !== 10 && code !== 11);
     }
   }
+  if (qualify.guests != null) {
+    const confirmed = await confirmClientGuests({
+      ...confirmInput,
+      claimed: qualify.guests,
+    });
+    creditsTotal += confirmed.credits;
+    if (confirmed.guests !== qualify.guests) {
+      console.error('ol-bot guests confirm mismatch', {
+        text,
+        claimed: qualify.guests,
+        confirmed: confirmed.guests,
+      });
+      qualify.guests = confirmed.guests;
+      qualify.residents = confirmed.guests == null
+        ? null
+        : residentsFromGuests(confirmed.guests);
+    }
+  }
   if (
     claimedIntentFlag(parsed, 'offer_reject', 'offerReject')
     && !qualify.clientIntent.wantsOperator
@@ -2640,6 +2940,14 @@ export async function extractClientQualify(input) {
     if (!confirmed.wholeApartment) {
       console.error('ol-bot whole_apartment confirm mismatch', { text });
       qualify.wholeApartment = false;
+    }
+  }
+  if (qualify.housingBoth) {
+    const confirmed = await confirmClientHousingBoth(confirmInput);
+    creditsTotal += confirmed.credits;
+    if (!confirmed.housingBoth) {
+      console.error('ol-bot housing_both confirm mismatch', { text });
+      qualify.housingBoth = false;
     }
   }
   if (qualify.clientIntent.qualifyRefusal) {

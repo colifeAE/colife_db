@@ -33,14 +33,22 @@ const RENTAL_FLOW = new Set([
  *
  * @param {string|null|undefined} current
  * @param {string} next
+ * @param {string[]|null} [allowedScenarios]
  * @returns {boolean}
  */
-export function canReplaceCategory(current, next) {
+export function canReplaceCategory(current, next, allowedScenarios = null) {
   if (!next) return false;
   if (!current) return true;
   if (current === next) return false;
   if (current === 'non_target') return false;
   if (next === 'non_target') return true;
   if (RENTAL_FLOW.has(current) && RENTAL_FLOW.has(next)) return true;
+  if (
+    Array.isArray(allowedScenarios)
+    && allowedScenarios.includes(next)
+    && !Object.prototype.hasOwnProperty.call(RANK, next)
+  ) {
+    return current !== 'non_target';
+  }
   return (RANK[next] || 0) > (RANK[current] || 0);
 }

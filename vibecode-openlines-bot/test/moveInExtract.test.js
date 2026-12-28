@@ -11,9 +11,13 @@ import {
 import {
   extractClientMoveInDate,
   finalizeClientMoveInExtract,
+  todayIso,
   nearestUpcomingMoveInDate,
   parseMoveInExtractPayload,
   resolveMonthPartMoveInWindow,
+  resolveEndOfMonthMoveInDate,
+  resolveNamedMonthMoveInWindow,
+  resolveNamedWeekMoveInWindow,
   resolveSlashMoveInDate,
   setMoveInExtractTestHook,
 } from '../lib/moveInExtract.js';
@@ -164,6 +168,66 @@ test('finalize keeps the model calendar date', () => {
   assert.equal(finalizeClientMoveInExtract('around 15 April', '15-04-2027').moveInDate, '15-04-2027');
   assert.equal(finalizeClientMoveInExtract('in February', '01-02-2027').moveInDate, '01-02-2027');
   assert.equal(finalizeClientMoveInExtract('Till the end of December? 20% discount', null).moveInDate, null);
+  assert.equal(finalizeClientMoveInExtract('around Christmas', '25-12-2027').moveInDate, '25-12-2027');
+});
+
+test('listing Christmas and stay-until dates are not a client move-in', () => {
+  assert.equal(finalizeClientMoveInExtract('Christmas', '25-12-2027').moveInDate, null);
+  assert.equal(finalizeClientMoveInExtract('Christmas', '25-12-2027').moveInWindowEnd, null);
+  const today = todayIso().split('-').reverse().join('-');
+  assert.equal(finalizeClientMoveInExtract('christmas as soon as possible', '25-12-2027').moveInDate, today);
+  assert.equal(finalizeClientMoveInExtract('christmas as soon as possible', null).moveInDate, today);
+  assert.equal(finalizeClientMoveInExtract('Christmas What is the minimum tenure?', '25-12-2027').moveInDate, null);
+  assert.equal(
+    finalizeClientMoveInExtract('Christmas\nHi Kate! I have immediate availability', '25-12-2027').moveInDate,
+    null,
+  );
+  assert.equal(
+    finalizeClientMoveInExtract('Christmas\nHi Kate! I have immediate availability', todayIso()).moveInDate,
+    null,
+  );
+  assert.equal(finalizeClientMoveInExtract('I will stay until around mid May', '10-05-2027').moveInDate, null);
+  assert.equal(
+    finalizeClientMoveInExtract(
+      'In the single bedroom, until around mid May, my wife and baby are expected to arrive late May or early June',
+      '10-05-2027',
+    ).moveInDate,
+    null,
+  );
+  assert.equal(finalizeClientMoveInExtract('christmas\nmarch 2027', '25-12-2027').moveInDate, '01-03-2027');
+});
+
+test('named week of a month keeps the week window', () => {
+  const second = resolveNamedWeekMoveInWindow('Jan 2nd week');
+  assert.equal(second?.start, '08-01-2027');
+  assert.equal(second?.end, '14-01-2027');
+  assert.equal(finalizeClientMoveInExtract('2nd week of January', '01-01-2027').moveInDate, '08-01-2027');
+  assert.equal(finalizeClientMoveInExtract('2nd week of January', '01-01-2027').moveInWindowEnd, '14-01-2027');
+  assert.equal(resolveNamedWeekMoveInWindow('first week of January')?.start, '01-01-2027');
+  assert.equal(resolveNamedWeekMoveInWindow('in two weeks'), null);
+  assert.equal(resolveNamedWeekMoveInWindow('next week'), null);
+});
+
+test('named month range without a day keeps the first month', () => {
+  const hit = resolveNamedMonthMoveInWindow('Ideally by July or August 2027');
+  assert.equal(hit?.start, '01-07-2027');
+  assert.equal(hit?.end, '31-08-2027');
+  assert.equal(finalizeClientMoveInExtract('Ideally by July or August 2027', null).moveInDate, '01-07-2027');
+  assert.equal(resolveNamedMonthMoveInWindow('during July'), null);
+  assert.equal(resolveNamedMonthMoveInWindow('around April next year'), null);
+  assert.equal(resolveNamedMonthMoveInWindow('May I check if the bathroom is private or shared?'), null);
+  assert.equal(finalizeClientMoveInExtract('May I ask if I am speaking with a real person?', null).moveInDate, null);
+  assert.equal(resolveNamedMonthMoveInWindow('maybe later'), null);
+  assert.equal(resolveNamedMonthMoveInWindow('in May')?.start, '01-05-2027');
+});
+
+test('end of a named month keeps the last day', () => {
+  assert.equal(resolveEndOfMonthMoveInDate('I’ll be moving in at the end of January'), '31-01-2027');
+  assert.equal(finalizeClientMoveInExtract('I’ll be moving in at the end of January', '01-01-2027').moveInDate, '31-01-2027');
+  assert.equal(resolveNamedMonthMoveInWindow('I’ll be moving in at the end of January'), null);
+  assert.equal(finalizeClientMoveInExtract('By end of Dec', null).moveInDate, '31-12-2026');
+  assert.equal(resolveEndOfMonthMoveInDate('Till the end of December? 20% discount'), null);
+  assert.equal(finalizeClientMoveInExtract('January', '01-01-2027').moveInDate, '01-01-2027');
 });
 
 test('extract hook returns calendar date before gates', async () => {
@@ -180,5 +244,12 @@ test('extract hook returns calendar date before gates', async () => {
     text: 'Till the end of December discount?',
   });
   assert.equal(miss.moveInDate, null);
+  setMoveInExtractTestHook(({ text }) => (text === 'Christmas' ? '2026-12-25' : null));
+  const listing = await extractClientMoveInDate({
+    apiKey: 'test',
+    model: 'test',
+    text: 'Christmas',
+  });
+  assert.equal(listing.moveInDate, null);
   setMoveInExtractTestHook(null);
 });

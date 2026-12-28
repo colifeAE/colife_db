@@ -11,6 +11,7 @@ import {
   nextMissingQualifyNoticeKey,
   nextUnrepeatedQualifyNoticeKey,
   unansweredQualifyFlexDue,
+  repeatedUnansweredQualifyFields,
   qualifyRefusalDue,
   looksLikeQualifyRefusal,
   nextOobTypeDown,
@@ -472,9 +473,9 @@ test('shown studio exhausts the apartment ladder even if saved type stays 3BR', 
   state.extras.catalogMinPrice = 9920;
   state.extras.lastSearchNotFound = true;
   assert.equal(oobApartmentLadderExhausted(state), true);
-  assert.equal(oobSharingAskDue(state), false);
-  assert.equal(oobCloseDue(state), true);
-  assert.equal(oobLeaveGate(state), null);
+  assert.equal(oobSharingAskDue(state), true);
+  assert.equal(oobCloseDue(state), false);
+  assert.equal(oobLeaveGate(state)?.error, 'oob_sharing_required');
 });
 
 test('sharing question is allowed after the apartment ladder when budget is below catalog min', async () => {
@@ -509,6 +510,58 @@ test('sharing question is allowed after the apartment ladder when budget is belo
   );
   assert.equal(ok.ok, true);
   assert.equal(oobLeaveGate(state)?.error, 'oob_sharing_required');
+});
+
+test('studio price question after shown pack must say that price is unavailable', async () => {
+  const state = createDialogState();
+  state.language = 'en';
+  state.savedMoveInDate = '15-01-2027';
+  state.routingMoveInDate = '15-01-2027';
+  state.period = 12;
+  state.budget = 12000;
+  state.types = [0, 1, 2, 3];
+  state.apartmentType = 'apartment';
+  state.shownLinks = ['https://colife.hk/tproduct/38.1'];
+  state.extras.lastClientText = 'These are over my budget\nAny studio at $10000?';
+  const blocked = await guardMakeAnswer(
+    state,
+    'The studio in Sai Ying Pun is 21,900 HKD per month and is available from 11 January.',
+    { searchedThisTurn: false, lastSearchCount: 0 },
+  );
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.error, 'shown_type_price_miss_required');
+  const ok = await guardMakeAnswer(
+    state,
+    'No, there is no studio at 10,000. The shown studio is 21,900.',
+    { searchedThisTurn: false, lastSearchCount: 0 },
+  );
+  assert.equal(ok.ok, true);
+});
+
+test('sharing question about shown apartments cannot re-list the catalog', async () => {
+  const state = createDialogState();
+  state.language = 'en';
+  state.savedMoveInDate = '15-01-2027';
+  state.routingMoveInDate = '15-01-2027';
+  state.period = 12;
+  state.budget = 25000;
+  state.types = [2];
+  state.apartmentType = 'apartment';
+  state.shownLinks = ['https://colife.hk/tproduct/78'];
+  state.extras.lastClientText = 'were these shared?';
+  const blocked = await guardMakeAnswer(
+    state,
+    'Here is another option https://colife.hk/tproduct/69-studio-central',
+    { searchedThisTurn: true, lastSearchCount: 1 },
+  );
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.error, 'shown_sharing_answer_required');
+  const ok = await guardMakeAnswer(
+    state,
+    'No, these are private apartments, not shared rooms. Which option would you like to consider?',
+    { searchedThisTurn: false, lastSearchCount: 0 },
+  );
+  assert.equal(ok.ok, true);
 });
 
 test('make_answer tool applies guard', async () => {
@@ -660,6 +713,21 @@ test('wait-only reply is blocked', async () => {
   assert.equal(viewing.ok, false);
   assert.equal(viewing.error, 'bot_self_book');
   assert.match(String(viewing.agentInstruction || ''), /ask_move_in/);
+  const ready = createDialogState();
+  ready.routingMoveInDate = '15-02-2027';
+  ready.period = 3;
+  ready.budget = 20000;
+  ready.apartmentType = 'studio';
+  ready.types = [0];
+  ready.shownLinks = ['https://colife.hk/tproduct/1'];
+  const shownBook = await guardMakeAnswer(
+    ready,
+    'Would you like me to proceed with the booking for you?',
+    {},
+  );
+  assert.equal(shownBook.error, 'bot_self_book');
+  assert.match(String(shownBook.agentInstruction || ''), /which option/i);
+  assert.doesNotMatch(String(shownBook.agentInstruction || ''), /leave_chat/);
 });
 
 test('short EN reply blocked when language=ru', async () => {
@@ -727,7 +795,7 @@ test('bathroom question is not treated as a long-stay question', async () => {
   state.language = 'en';
   state.transcript = ['User: May I check if the bathroom is private or shared?'];
   const { applyClientIntent } = await import('../lib/clientIntent.js');
-  applyClientIntent(state, { kb_question: null });
+  applyClientIntent(state, { kb_question: 'long_stay' });
   const answered = await guardMakeAnswer(
     state,
     'Ensuite rooms have a private bathroom. Single rooms share a bathroom. Whole apartments follow the listing. When would you like to check in?',
@@ -736,15 +804,14 @@ test('bathroom question is not treated as a long-stay question', async () => {
   assert.equal(answered.ok, true);
 });
 
-test('long-stay question cannot be replaced by only a move-in ask', async () => {
+test('knowledge-base answers stay with Main and are not blocked by a kb flag', async () => {
   const state = createDialogState();
   state.language = 'yue';
   state.transcript = ['User: hi, we might be moving in around April next year.\n可以長租嗎'];
   const { applyClientIntent } = await import('../lib/clientIntent.js');
   applyClientIntent(state, { kb_question: 'long_stay' });
-  const blocked = await guardMakeAnswer(state, '你想幾時入住？', {});
-  assert.equal(blocked.ok, false);
-  assert.equal(blocked.error, 'kb_question_unanswered');
+  const moveInOnly = await guardMakeAnswer(state, '你想幾時入住？', {});
+  assert.equal(moveInOnly.ok, true);
   const answered = await guardMakeAnswer(state, '可以，租期一般係 1 至 12 個月。你想幾時入住？', {});
   assert.equal(answered.ok, true);
   const skippedDate = await guardMakeAnswer(state, '可以，租期一般係 1 至 12 個月。請問你打算租幾耐？', {});
@@ -1526,6 +1593,27 @@ test('mixed budget batch gets a some-above caption', () => {
   assert.match(captioned, /Some of these options are slightly above your budget/);
 });
 
+test('dropped named area captions other-district catalog', () => {
+  const state = createDialogState();
+  state.language = 'en';
+  state.budget = 11000;
+  state.extras.oobAreaDropped = true;
+  state.extras.oobRequestedArea = ['Sheung Wan', 'Wan Chai', 'Central'];
+  const runtime = {
+    lastSearchCount: 2,
+    lastSearchApartments: [
+      { apartment: { price: 9920 } },
+      { apartment: { price: 11250 } },
+    ],
+  };
+  const captioned = ensureCatalogOfferCaption(
+    '1. https://colife.hk/tproduct/1 — 9920 HKD\n2. https://colife.hk/tproduct/2 — 11250 HKD',
+    state,
+    runtime,
+  );
+  assert.match(captioned, /There are no free options in Sheung Wan, Wan Chai, Central/);
+});
+
 test('unanswered qualify reply asks for flex catalog options', async () => {
   const state = createDialogState();
   const before = { budget: false, period: false, move_in: true, type: false };
@@ -1546,7 +1634,7 @@ test('unanswered qualify reply asks for flex catalog options', async () => {
       { ...before, area: ['Central'] },
       { ...after, area: ['Sheung Wan'] },
     ),
-    false,
+    true,
   );
   assert.equal(
     await unansweredQualifyFlexDue(
@@ -1565,7 +1653,7 @@ test('unanswered qualify reply asks for flex catalog options', async () => {
       { ...before, budget: true, budgetValue: 10000 },
       { ...after, budget: true, budgetValue: 11000 },
     ),
-    false,
+    true,
   );
   assert.equal(
     await unansweredQualifyFlexDue(
@@ -1589,6 +1677,31 @@ test('unanswered qualify reply asks for flex catalog options', async () => {
   );
 });
 
+test('area change still blocks repeating unanswered qualify ask', async () => {
+  const { classifyBotReplyForText } = await import('../lib/askedQualifyFields.js');
+  const state = createDialogState();
+  state.routingMoveInDate = '07-01-2027';
+  state.types = [10];
+  state.apartmentType = 'single_room';
+  const last = 'How long would you like to stay and what is your monthly budget?';
+  state.transcript = ['User: Jan 7', `Bot: ${last}`];
+  state.extras.slotsBeforeQualifyFlex = {
+    move_in: true,
+    period: false,
+    budget: false,
+    type: true,
+    area: ['Wan Chai'],
+    moveInValue: '07-01-2027',
+  };
+  state.extras.slotsAfterHydrate = {
+    ...state.extras.slotsBeforeQualifyFlex,
+    area: ['Sheung Wan', 'Central', 'Wan Chai'],
+  };
+  await classifyBotReplyForText(state, last);
+  await classifyBotReplyForText(state, last);
+  assert.deepEqual(repeatedUnansweredQualifyFields(state, last), ['period', 'budget']);
+});
+
 test('explicit qualify refusal stops unanswered flex', async () => {
   const { applyClientIntent } = await import('../lib/clientIntent.js');
   const state = createDialogState();
@@ -1597,6 +1710,20 @@ test('explicit qualify refusal stops unanswered flex', async () => {
   applyClientIntent(state, { qualify_refusal: true });
   assert.equal(looksLikeQualifyRefusal(state), true);
   assert.equal(qualifyRefusalDue(state, "I don't know"), true);
+  const afterUnitAsk = createDialogState();
+  afterUnitAsk.routingMoveInDate = '15-02-2027';
+  afterUnitAsk.transcript = [
+    'User: photo',
+    'Bot: Could you please provide the unit number or a link to the post?',
+  ];
+  afterUnitAsk.extras.askedQualifyFieldsCache = {
+    'Could you please provide the unit number or a link to the post?': {
+      fields: ['unit'],
+      acts: {},
+    },
+  };
+  applyClientIntent(afterUnitAsk, { qualify_refusal: true });
+  assert.equal(qualifyRefusalDue(afterUnitAsk, "I don't know it"), false);
   state.extras.qualifyRefused = true;
   const before = { budget: false, period: false, move_in: true, type: false };
   const after = { budget: false, period: false, move_in: true, type: false };

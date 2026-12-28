@@ -44,8 +44,12 @@ import {
   setLeadIntentConfirmTestHook,
   confirmClientHousingRoom,
   setHousingRoomConfirmTestHook,
+  confirmClientGuests,
+  setGuestsConfirmTestHook,
   confirmClientWholeApartment,
   setWholeApartmentConfirmTestHook,
+  confirmClientHousingBoth,
+  setHousingBothConfirmTestHook,
   confirmClientQualifyRefusal,
   setQualifyRefusalConfirmTestHook,
   confirmClientGreetingOnly,
@@ -55,6 +59,7 @@ import {
   confirmClientAreaFlexible,
   setAreaFlexibleConfirmTestHook,
 } from '../lib/qualifyExtract.js';
+import { matchAreasInText, resolveHandbookArea, seedHandbooks } from '../lib/handbook.js';
 import { warmTestHandbooks } from './helpers.js';
 import {
   askedFieldsFromClassifyPayload,
@@ -64,6 +69,17 @@ import {
 } from '../lib/askedQualifyFields.js';
 
 warmTestHandbooks();
+
+test('CWB maps to Causeway Bay', () => {
+  seedHandbooks(0, {
+    areas: {
+      aliases: { causeway_bay: ['Causeway Bay', 'CWB'] },
+      names: ['Causeway Bay'],
+    },
+  });
+  assert.equal(matchAreasInText('CWB, Wan Chai, Central', 0, null).includes('Causeway Bay'), true);
+  warmTestHandbooks();
+});
 
 test('parseQualifyExtractPayload reads the last JSON object', () => {
   const parsed = parseQualifyExtractPayload(
@@ -132,6 +148,31 @@ test('validate keeps listing_price from extract and does not write it as budget'
   });
   assert.equal(stated.budget, 8400);
   assert.equal(stated.listingPrice, null);
+  const listingFollowup = validateClientQualifyExtract(
+    '9400 hkd',
+    { budget: 9400, listing_price: null, budget_currency: 'HKD' },
+    { previousClientText: 'How many sq ft', previousBotText: 'When do you plan to move in?' },
+  );
+  assert.equal(listingFollowup.listingPrice, 9400);
+  assert.equal(listingFollowup.budget, null);
+  const startingFrom = validateClientQualifyExtract(
+    'apartments from 8,400hkd I am moving on February 13',
+    { budget: 8400, listing_price: 8400, budget_currency: 'HKD' },
+  );
+  assert.equal(startingFrom.listingPrice, null);
+  assert.equal(startingFrom.budget, null);
+  const datedRoom = validateClientQualifyExtract(
+    'I need a room from 20 January for 3 months under 10000 HKD',
+    { budget: 10000, listing_price: null, budget_currency: 'HKD', period_months: 3 },
+  );
+  assert.equal(datedRoom.budget, 10000);
+  assert.equal(datedRoom.listingPrice, null);
+  const stayUntil = validateClientQualifyExtract(
+    'I will stay until around mid May',
+    { period_months: null },
+    { previousDate: '21-02-2027' },
+  );
+  assert.equal(stayUntil.periodMonths, 3);
 });
 
 test('validate drops a stay delay and keeps a model stay length', () => {
@@ -158,6 +199,35 @@ test('validate drops a stay delay and keeps a model stay length', () => {
   assert.equal(dateOnly.periodMonths, 1);
 });
 
+test('validate keeps a model district when the client mistyped the handbook name', () => {
+  seedHandbooks(0, {
+    areas: {
+      aliases: { happy_valley: ['Happy Valley'] },
+      names: ['Happy Valley', 'Causeway Bay'],
+    },
+  });
+  assert.equal(resolveHandbookArea('Happy Vale', 0, null), 'Happy Valley');
+  const typed = validateClientQualifyExtract(
+    'whether they are closer to Happy Vale—those areas',
+    { area: ['Happy Valley'] },
+    { botId: 0, portalId: null },
+  );
+  assert.deepEqual(typed.area, ['Happy Valley']);
+  const rawTypo = validateClientQualifyExtract(
+    'Happy Vale',
+    { area: ['Happy Vale'] },
+    { botId: 0, portalId: null },
+  );
+  assert.deepEqual(rawTypo.area, ['Happy Valley']);
+  const invented = validateClientQualifyExtract(
+    'Happy Vale',
+    { area: ['Causeway Bay'] },
+    { botId: 0, portalId: null },
+  );
+  assert.deepEqual(invented.area, []);
+  warmTestHandbooks();
+});
+
 test('validate keeps model catalog types and handbook areas named in the text', () => {
   const types = validateClientQualifyExtract('1 bedroom in JVC', {
     types: [1],
@@ -173,6 +243,18 @@ test('validate keeps model catalog types and handbook areas named in the text', 
   });
   assert.equal(both.housingBoth, true);
   assert.deepEqual(both.types, []);
+});
+
+test('short_term accept does not overwrite an already saved stay', () => {
+  const state = createDialogState();
+  state.period = 3;
+  state.extras.shortTermNoticeSent = true;
+  applyClientQualifyExtract(state, {
+    shortTermAccept: true,
+    periodMonths: null,
+  });
+  assert.equal(state.period, 3);
+  assert.equal(state.extras.shortTermAccepted, true);
 });
 
 test('validate keeps short_term_accept from extract', () => {
@@ -229,6 +311,20 @@ test('rental dialog does not switch to non_target from a later extract', () => {
     lead_intent: 'non_target',
   }));
   assert.equal(state.extras.leadIntent, 'rental');
+});
+
+test('first extract keeps non_target when the same message also names stay slots', () => {
+  const state = createDialogState();
+  applyClientQualifyExtract(state, validateClientQualifyExtract(
+    'Hi! I am planning to visit Hong Kong in early March, and I would be happy to collaborate with you!',
+    {
+      lead_intent: 'non_target',
+      period_months: 0.25,
+      whole_apartment: true,
+    },
+  ));
+  assert.equal(state.extras.leadIntent, 'non_target');
+  assert.equal(state.period, 0.25);
 });
 
 test('whole apartment after shown rooms declines a second sharing offer', () => {
@@ -669,6 +765,24 @@ test('lead intent confirm keeps recruiting only when the message is a job reques
   setLeadIntentConfirmTestHook(null);
 });
 
+test('housing both confirm rejects an apartments-or-rooms availability question', async () => {
+  setHousingBothConfirmTestHook(() => ({ housing_both: false }));
+  const question = await confirmClientHousingBoth({
+    apiKey: 'test',
+    model: 'test',
+    text: 'Are there full apartments available or just rooms?',
+  });
+  assert.equal(question.housingBoth, false);
+  setHousingBothConfirmTestHook(() => ({ housing_both: true }));
+  const want = await confirmClientHousingBoth({
+    apiKey: 'test',
+    model: 'test',
+    text: 'Apartment and room too',
+  });
+  assert.equal(want.housingBoth, true);
+  setHousingBothConfirmTestHook(null);
+});
+
 test('whole apartment confirm rejects a private-options budget question', async () => {
   setWholeApartmentConfirmTestHook(() => ({ whole_apartment: false }));
   const question = await confirmClientWholeApartment({
@@ -757,6 +871,26 @@ test('area flexible confirm keeps only any-area or change-area', async () => {
   });
   assert.equal(any.areaFlexible, true);
   setAreaFlexibleConfirmTestHook(null);
+});
+
+test('guests confirm keeps only people of the requested stay', async () => {
+  setGuestsConfirmTestHook(() => ({ guests: 1 }));
+  const later = await confirmClientGuests({
+    apiKey: 'test',
+    model: 'test',
+    text: 'I will stay first, my family arrives after I leave',
+    claimed: 3,
+  });
+  assert.equal(later.guests, 1);
+  setGuestsConfirmTestHook(() => ({ guests: 2 }));
+  const couple = await confirmClientGuests({
+    apiKey: 'test',
+    model: 'test',
+    text: 'My friend and I are looking for a room',
+    claimed: 2,
+  });
+  assert.equal(couple.guests, 2);
+  setGuestsConfirmTestHook(null);
 });
 
 test('housing room confirm rejects a shared-room question', async () => {

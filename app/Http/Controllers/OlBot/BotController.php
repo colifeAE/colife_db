@@ -98,6 +98,7 @@ class BotController extends Controller
             ? OlBotCatalogDefaults::HK_SCENARIOS
             : OlBotCatalogDefaults::SCENARIOS;
         OlBotSetting::setValue($botId, 'scenario_keys', json_encode($scenarios));
+        OlBotSetting::setValue($botId, 'marketing_keys', json_encode(OlBotCatalogDefaults::MARKETING));
         OlBotSetting::setValue($botId, 'skill_keys', json_encode(OlBotCatalogDefaults::SKILLS));
         OlBotSetting::setValue($botId, 'tool_keys', json_encode(OlBotCatalogDefaults::TOOLS));
         OlBotContext::select($request, $bot);

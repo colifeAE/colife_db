@@ -47,6 +47,28 @@ export function emptyClientIntent() {
 }
 
 /**
+ * Amount named in a shown-catalog question about a housing type, or null.
+ *
+ * @param {string|null|undefined} text
+ * @returns {number|null}
+ */
+export function shownTypePriceAskAmount(text) {
+  const t = String(text || '');
+  if (!/\?/.test(t)) return null;
+  if (
+    !/\b(?:studio|apartment|flat|room|1\s*br|2\s*br|3\s*br)\b/i.test(t)
+    && !/студи|квартир|комнат/i.test(t)
+    && !/開放式|單位|房間|房间/.test(t)
+  ) {
+    return null;
+  }
+  const hit = t.replace(/,/g, '').match(/(?:\$|hkd|hk\$)?\s*(\d{4,6})/i);
+  if (!hit) return null;
+  const amount = Number(hit[1]);
+  return Number.isFinite(amount) && amount >= 1000 ? amount : null;
+}
+
+/**
  * @param {unknown} value
  * @returns {boolean}
  */

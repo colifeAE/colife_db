@@ -215,6 +215,11 @@ test('strips handbook ignore-message connector stubs', () => {
   assert.equal(stripIgnoreMessages(instagram, phrases), '');
   assert.equal(stripIgnoreMessages(`${instagram}\nHi, this David....`, phrases), 'Hi, this David....');
   assert.equal(stripIgnoreMessages('Hi, this David....', phrases), 'Hi, this David....');
+  const systemPhrases = parseIgnoreMessages('System message: * is connected to an open channel');
+  assert.equal(
+    stripIgnoreMessages('System message: +85269160792 is connected to an open channel', systemPhrases),
+    '',
+  );
   assert.equal(
     shouldHandleMessageEvent({
       type: 'ONIMBOTV2MESSAGEADD',

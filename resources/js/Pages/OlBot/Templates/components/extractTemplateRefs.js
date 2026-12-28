@@ -168,16 +168,17 @@ export function hrefForTemplateToken(token) {
         return `/ol-bot/templates/scenarios/${String(scenarioMatch[1]).toLowerCase()}`;
     }
 
+    const marketingMatch = /^marketing:([a-z0-9_]+)$/i.exec(raw);
+    if (marketingMatch) {
+        return `/ol-bot/templates/marketing/${String(marketingMatch[1]).toLowerCase()}`;
+    }
+
     if (raw === 'Main') {
         return '/ol-bot/templates/main';
     }
 
     const tool = raw.toLowerCase();
     if (KNOWN_TOOLS.includes(tool)) {
-        if (tool === 'activate_scenario' || tool === 'make_answer' || tool === 'redirect_to_operator') {
-            return '/ol-bot/templates/tools';
-        }
-
         return `/ol-bot/templates/tools/${tool}`;
     }
 
@@ -198,7 +199,7 @@ export function linkifyInstructionHtml(body) {
 
     const toolsAlt = KNOWN_TOOLS.map((tool) => tool.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
     const re = new RegExp(
-        `\\bskill:[a-z0-9_]+(?:#[a-z0-9_]+)?\\b|\\bclient_notices#[a-z0-9_]+\\b|\\bscenario:[a-z0-9_]+\\b|\\b(?:${toolsAlt})\\b|(?<![\\p{L}\\p{N}])Main(?![\\p{L}\\p{N}])`,
+        `\\bskill:[a-z0-9_]+(?:#[a-z0-9_]+)?\\b|\\bclient_notices#[a-z0-9_]+\\b|\\bscenario:[a-z0-9_]+\\b|\\bmarketing:[a-z0-9_]+\\b|\\b(?:${toolsAlt})\\b|(?<![\\p{L}\\p{N}])Main(?![\\p{L}\\p{N}])`,
         'giu',
     );
 
@@ -266,6 +267,11 @@ export function extractTemplateRefs(body) {
         add('scenario', `scenario:${name}`, `/ol-bot/templates/scenarios/${name}`, `scenario:${name}`);
     }
 
+    for (const match of text.matchAll(/\bmarketing:([a-z0-9_]+)\b/gi)) {
+        const name = String(match[1] || '').toLowerCase();
+        add('marketing', `marketing:${name}`, `/ol-bot/templates/marketing/${name}`, `marketing:${name}`);
+    }
+
     for (const name of KNOWN_SCENARIOS) {
         const re = new RegExp(
             `(?:агента\\s+с\\s+именем|activate_scenario|сценари\\p{L}*)[^\\n]{0,24}["'\`]?${name}["'\`]?`,
@@ -277,12 +283,6 @@ export function extractTemplateRefs(body) {
     }
 
     for (const tool of KNOWN_TOOLS) {
-        if (tool === 'activate_scenario' || tool === 'make_answer' || tool === 'redirect_to_operator') {
-            if (new RegExp(`\\b${tool}\\b`, 'i').test(text)) {
-                add('tool', `tool:${tool}`, `/ol-bot/templates/tools`, tool);
-            }
-            continue;
-        }
         if (new RegExp(`\\b${tool}\\b`, 'i').test(text)) {
             add('tool', `tool:${tool}`, `/ol-bot/templates/tools/${tool}`, tool);
         }

@@ -164,7 +164,24 @@ export function parseIgnoreMessages(body) {
 export function isIgnoreMessage(text, phrases) {
   const key = normalizeIgnoreMessage(text);
   if (!key) return false;
-  return (phrases || []).some((phrase) => normalizeIgnoreMessage(phrase) === key);
+  return (phrases || []).some((phrase) => ignorePhraseMatches(key, normalizeIgnoreMessage(phrase)));
+}
+
+/**
+ * Exact stub match, or a * wildcard for connector lines with a changing phone.
+ *
+ * @param {string} textKey
+ * @param {string} phraseKey
+ * @returns {boolean}
+ */
+function ignorePhraseMatches(textKey, phraseKey) {
+  if (!phraseKey) return false;
+  if (!phraseKey.includes('*')) return textKey === phraseKey;
+  const pattern = phraseKey
+    .split('*')
+    .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('.+');
+  return new RegExp(`^${pattern}$`).test(textKey);
 }
 
 /**

@@ -18,6 +18,12 @@ test('rental categories may move either way mid-dialog', () => {
   assert.equal(canReplaceCategory('supertarget', 'supertarget'), false);
 });
 
+test('admin scenario category can replace a rental category', () => {
+  assert.equal(canReplaceCategory('target', 'student_housing', ['sharing', 'student_housing']), true);
+  assert.equal(canReplaceCategory('target', 'student_housing', ['sharing']), false);
+  assert.equal(canReplaceCategory('non_target', 'student_housing', ['student_housing']), false);
+});
+
 test('non_target stays sticky', () => {
   assert.equal(canReplaceCategory('non_target', 'target'), false);
   assert.equal(canReplaceCategory('non_target', 'postponed'), false);

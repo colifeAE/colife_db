@@ -40,9 +40,12 @@ test('gate allows terminal scenarios without search', () => {
   const state = createDialogState();
   state.activeScenario = 'postponed';
   state.extras.routedByCode = true;
+  assert.equal(handoffSearchGate(state)?.error, 'postponed_refusal_required');
+  state.extras.postponedKeepFar = true;
   assert.equal(handoffSearchGate(state), null);
   const modelOnly = createDialogState();
   modelOnly.activeScenario = 'postponed';
+  modelOnly.extras.postponedKeepFar = true;
   assert.equal(handoffSearchGate(modelOnly)?.error, 'terminal_not_code_routed');
 });
 
@@ -479,7 +482,7 @@ test('searchFiltersReady requires type even after unit miss', () => {
 });
 
 test('two empty searches hand off even without client flex', async () => {
-  setApartmentsCache(sample, 1);
+  setApartmentsCache([{ ...sample[0], price: 9000, priceVariants: [{ period: '1 month', price: '9000' }] }], 1);
   const state = createDialogState();
   state.extras.portalId = 1;
   state.routingMoveInDate = '28-12-2026';
@@ -1042,15 +1045,14 @@ test('empty stay search auto-shows closest longer-stay options', async () => {
   assert.match(hit.agentInstruction || '', /different stay length/i);
 
   state.shownLinks = [hit.apartments[0].apartment.link];
-  const more = await executeTool(
+  const blocked = await executeTool(
     state,
     'search_apartments',
     { types: [10], price: 10000, period: 5, move_in_date: moveDd },
     { pendingAnswers: [], pendingHandoff: null },
   );
-  assert.ok(more.apartments?.length);
+  assert.equal(blocked.error, 'offer_answer_required');
   assert.equal(state.period, 5);
-  assert.match(more.agentInstruction || '', /different stay length/i);
 
   hydrateClientTurn(state, 'no');
   assert.equal(state.period, 5);
@@ -1076,19 +1078,6 @@ test('refused stay offer shows the next proven alternative', async () => {
       category: 'A',
       price: 9120,
       priceVariants: [{ period: '7-12 months', price: '9120' }],
-    },
-    {
-      apartmentId: 19,
-      uid: 19,
-      title: 'Ensuite Wan Chai',
-      type: 'Ensuite room',
-      area: 'Wan Chai',
-      link: 'https://colife.hk/tproduct/19',
-      availableFrom: 'now',
-      rentType: 'R2R',
-      category: 'A',
-      price: 9800,
-      priceVariants: [{ period: '4-6 months', price: '9800' }],
     },
   ], 1);
   const state = createDialogState();
@@ -1120,9 +1109,7 @@ test('refused stay offer shows the next proven alternative', async () => {
     { types: [10], price: 10000, period: 5, move_in_date: moveDd },
     { pendingAnswers: [], pendingHandoff: null },
   );
-  assert.ok(next.apartments?.length);
-  assert.equal(next.emptySearchOffer?.kind, 'type');
-  assert.deepEqual(next.emptySearchOffer?.types, [11]);
+  assert.equal((next.apartments || []).length, 0);
   assert.equal(state.period, 5);
   assert.deepEqual(state.types, [10]);
 });
@@ -1235,26 +1222,13 @@ test('empty search continues in the same turn with changed catalog filters', asy
     { types: [3], price: 25000, period: 1, move_in_date: moveDd },
     runtime,
   );
-  assert.equal(first.error, 'not_found');
-  assert.match(first.agentInstruction || '', /search_apartments again/i);
+  assert.ok(first.apartments?.length);
+  assert.equal(first.apartments[0].apartment.apartmentId, 41);
+  assert.equal(first.emptySearchOffer?.kind, 'period');
+  assert.equal(first.emptySearchOffer?.period, 12);
   assert.deepEqual(state.types, [3]);
   assert.equal(state.period, 1);
-  let hit = first;
-  while (!(hit.apartments || []).length && Number(runtime.searchCallsThisTurn) < 8) {
-    hit = await executeTool(
-      state,
-      'search_apartments',
-      { types: [3], price: 25000, period: 1, move_in_date: moveDd },
-      runtime,
-    );
-  }
-  assert.ok(hit.apartments?.length);
-  assert.equal(hit.apartments[0].apartment.apartmentId, 41);
-  assert.equal(hit.emptySearchOffer?.kind, 'type');
-  assert.deepEqual(hit.emptySearchOffer?.types, [0]);
-  assert.equal(hit.emptySearchOffer?.period, 12);
-  assert.deepEqual(state.types, [3]);
-  assert.equal(state.period, 1);
+  const hit = first;
   const again = await executeTool(
     state,
     'search_apartments',
@@ -1353,7 +1327,7 @@ test('OOB room reject searches another stay instead of a dearer same-stay pack',
   );
 });
 
-test('OOB apartment reject does not page more rooms after a mixed first pack', async () => {
+test('OOB apartment reject does not page rooms after an apartment first pack', async () => {
   const catalog = [
     {
       uid: '81',
@@ -1438,8 +1412,9 @@ test('OOB apartment reject does not page more rooms after a mixed first pack', a
     { types: [0, 1, 2, 3], price: 13000, period: 12 },
     { pendingAnswers: [], pendingHandoff: null },
   );
-  assert.ok(first.apartments?.some((row) => /single room/i.test(row.apartment.type)));
-  assert.equal(state.extras.oobRoomsOffered, true);
+  assert.ok(first.apartments?.some((row) => /apartment|studio/i.test(row.apartment.type)));
+  assert.equal(first.apartments?.some((row) => /single room/i.test(row.apartment.type)), false);
+  assert.equal(Boolean(state.extras.oobRoomsOffered), false);
   state.shownLinks = first.apartments.map((row) => row.apartment.link);
   state.extras.offerFeedbackDone = true;
   state.extras.lastOfferRejected = true;

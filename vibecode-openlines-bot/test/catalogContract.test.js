@@ -18,12 +18,15 @@ import {
   findByUnitNumber,
   findCatalogByListedPrice,
   keepBudgetAgainstShownListingPrice,
+  shownCatalogQuestionBlocksSearch,
   searchFiltersReady,
   shownCatalogAmountInText,
   shownCatalogHasAmount,
   shownCatalogSavedBudgetInText,
+  shownCatalogRepeatedBudgetThisTurn,
 } from '../lib/tools.js';
 import { createDialogState } from '../lib/state.js';
+import { shownTypePriceAskAmount } from '../lib/clientIntent.js';
 import { coerceTypesForApartmentIntent } from '../lib/types.js';
 
 const fixturesDir = join(dirname(fileURLToPath(import.meta.url)), 'fixtures');
@@ -160,6 +163,25 @@ test('ensureUnitCatalogLookup resolves unit before routing; searchFiltersReady',
   assert.equal(quote.priceForPeriod, 10320);
   assert.equal(quote.availableFrom, 'November');
 
+  const stayFlexState = createDialogState();
+  stayFlexState.period = 8;
+  stayFlexState.extras.emptySearchOffered = { kind: 'period', period: 6 };
+  const stayFlexQuote = buildUnitQuote(stayFlexState, {
+    unitNumber: '53.2',
+    title: 'Single Room, Golden Jubilee House, Causeway Bay',
+    link: 'https://colife.hk/tproduct/53-2',
+    availableFrom: 'December',
+    price: 13500,
+    priceUnit: 'month',
+    priceVariants: [
+      { period: '1-3 months', price: '13500' },
+      { period: '4-6 months', price: '14500' },
+      { period: '7-12 months', price: '12500' },
+    ],
+  });
+  assert.equal(stayFlexQuote.periodMonths, 6);
+  assert.equal(stayFlexQuote.priceForPeriod, 14500);
+
   const searchState = createDialogState();
   searchState.budget = 12000;
   searchState.period = 3;
@@ -273,4 +295,18 @@ test('shown catalog price question does not replace the saved client budget', ()
   assert.equal(shownCatalogSavedBudgetInText(state, '$22000 per month?\n23900??'), false);
   state.budget = 10000;
   assert.equal(shownCatalogSavedBudgetInText(state, 'There won\'t be any private options within 10k?'), true);
+  state.extras.slotsBeforeQualifyFlex = { budgetValue: 12000 };
+  assert.equal(shownCatalogRepeatedBudgetThisTurn(state, 'Too expensive Budget $10000 No Budget HKD10000'), false);
+  state.extras.slotsBeforeQualifyFlex = { budgetValue: 10000 };
+  assert.equal(shownCatalogRepeatedBudgetThisTurn(state, 'Too expensive Budget $10000 No Budget HKD10000'), true);
+  const studioAsk = { budget: 10000, listingPrice: null, types: [0], housingRoom: false, wholeApartment: true, housingBoth: false };
+  keepBudgetAgainstShownListingPrice(state, studioAsk, 'These are over my budget\nAny studio at $10000?');
+  assert.equal(studioAsk.budget, null);
+  assert.deepEqual(studioAsk.types, []);
+  assert.equal(shownTypePriceAskAmount('These are over my budget\nAny studio at $10000?'), 10000);
+  state.extras.lastClientText = 'were these shared?';
+  assert.equal(shownCatalogQuestionBlocksSearch(state), true);
+  state.extras.lastClientText = 'any studio at $10000?';
+  state.extras.lastOfferRejected = true;
+  assert.equal(shownCatalogQuestionBlocksSearch(state), true);
 });

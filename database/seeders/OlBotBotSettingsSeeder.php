@@ -27,6 +27,9 @@ class OlBotBotSettingsSeeder extends Seeder
             if (! OlBotSetting::getValue($botId, 'skill_keys')) {
                 OlBotSetting::setValue($botId, 'skill_keys', json_encode(OlBotCatalogDefaults::SKILLS));
             }
+            if (! OlBotSetting::getValue($botId, 'marketing_keys')) {
+                OlBotSetting::setValue($botId, 'marketing_keys', json_encode(OlBotCatalogDefaults::MARKETING));
+            }
             $this->command?->info("skill_keys ensured for {$bot->slug}");
         }
 

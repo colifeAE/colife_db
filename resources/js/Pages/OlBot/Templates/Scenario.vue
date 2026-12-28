@@ -13,12 +13,15 @@ const props = defineProps({
     scope: { type: Object, required: true },
     toolCatalog: { type: Array, default: () => [] },
     history: { type: Array, default: () => [] },
+    catalogKind: { type: String, default: 'scenario' },
     currentBot: { type: Object, default: null },
     bots: { type: Array, default: () => [] },
 });
 
 const page = usePage();
 const { t, scenarioLabel } = useOlBotI18n();
+const isMarketing = props.catalogKind === 'marketing';
+const listPath = isMarketing ? '/ol-bot/templates/marketing' : '/ol-bot/templates/scenarios';
 
 const keyHistory = computed(() =>
     props.history.filter((item) => item.template_key === props.scope.template_key),
@@ -36,18 +39,21 @@ const keyHistory = computed(() =>
         </div>
 
         <div class="mb-3">
-            <BotSwitcher :bots="bots" :current-bot="currentBot" redirect="/ol-bot/templates/scenarios" />
+            <BotSwitcher :bots="bots" :current-bot="currentBot" :redirect="listPath" />
         </div>
-        <TemplatesSubnav section="scenarios" />
+        <TemplatesSubnav :section="isMarketing ? 'marketing' : 'scenarios'" />
 
         <div class="flex flex-wrap items-center justify-between gap-3">
             <div class="flex flex-wrap items-center gap-2">
                 <h2 class="text-base font-semibold text-ink">{{ scenarioLabel(scope.name) }}</h2>
-                <span class="rounded-full bg-ink-muted/10 px-2.5 py-1 text-xs font-medium text-ink-muted">
+                <span
+                    v-if="!isMarketing"
+                    class="rounded-full bg-ink-muted/10 px-2.5 py-1 text-xs font-medium text-ink-muted"
+                >
                     {{ t('functionsCount') }} {{ scope.functions_count || 0 }}
                 </span>
             </div>
-            <Link href="/ol-bot/templates/scenarios" class="ui-btn ui-btn-secondary">{{ t('back') }}</Link>
+            <Link :href="listPath" class="ui-btn ui-btn-secondary">{{ t('back') }}</Link>
         </div>
 
         <InstructionEditor
@@ -58,6 +64,7 @@ const keyHistory = computed(() =>
         />
 
         <FunctionsPicker
+            v-if="!isMarketing"
             :scope-key="scope.scope_key"
             :tool-catalog="toolCatalog"
             :selected="scope.tool_keys || []"

@@ -26,9 +26,6 @@ class TemplateController extends Controller
         'main',
         'memory',
         'shared_preamble',
-        'activate_scenario',
-        'make_answer',
-        'redirect_to_operator',
     ];
 
     /**
@@ -139,6 +136,29 @@ class TemplateController extends Controller
                     $name,
                 )
             )->values(),
+            'catalogKind' => 'scenario',
+            ...$this->botProps($bot),
+        ]);
+    }
+
+    /**
+     * Marketing scenarios list.
+     */
+    public function marketingScenarios(Request $request): Response
+    {
+        $bot = OlBotContext::current($request);
+        [$active, , $bindings] = $this->catalog($bot);
+
+        return Inertia::render('OlBot/Templates/ScenariosIndex', [
+            'scenarios' => collect($this->marketingFor($bot))->map(
+                fn (string $name) => $this->scopePayload(
+                    'marketing:'.$name,
+                    $active->get('marketing:'.$name),
+                    $bindings,
+                    $name,
+                )
+            )->values(),
+            'catalogKind' => 'marketing',
             ...$this->botProps($bot),
         ]);
     }
@@ -161,6 +181,29 @@ class TemplateController extends Controller
             'scope' => $this->scopePayload($scopeKey, $active->get($scopeKey), $bindings, $name),
             'toolCatalog' => $tools,
             'history' => $history,
+            'catalogKind' => 'scenario',
+            ...$this->botProps($bot),
+        ]);
+    }
+
+    /**
+     * Single marketing scenario editor.
+     */
+    public function marketingScenario(Request $request, string $name): Response|RedirectResponse
+    {
+        $bot = OlBotContext::current($request);
+        if (! $this->isValidKey($name) || ! in_array($name, $this->marketingFor($bot), true)) {
+            return redirect()->route('ol-bot.templates.marketing', ['bot' => $bot->slug]);
+        }
+
+        [$active, $history, $bindings] = $this->catalog($bot);
+        $scopeKey = 'marketing:'.$name;
+
+        return Inertia::render('OlBot/Templates/Scenario', [
+            'scope' => $this->scopePayload($scopeKey, $active->get($scopeKey), $bindings, $name),
+            'toolCatalog' => [],
+            'history' => $history,
+            'catalogKind' => 'marketing',
             ...$this->botProps($bot),
         ]);
     }
@@ -250,13 +293,13 @@ class TemplateController extends Controller
     }
 
     /**
-     * Create a new scenario / skill / tool in the bot catalog.
+     * Create a new scenario / marketing scenario / skill / tool in the bot catalog.
      */
     public function create(Request $request): RedirectResponse
     {
         $bot = OlBotContext::current($request);
         $data = $request->validate([
-            'type' => ['required', 'string', 'in:scenario,skill,tool'],
+            'type' => ['required', 'string', 'in:scenario,marketing,skill,tool'],
             'name' => ['required', 'string', 'max:64', 'regex:/^[a-z][a-z0-9_]*$/'],
             'body' => ['nullable', 'string'],
         ]);
@@ -272,6 +315,7 @@ class TemplateController extends Controller
 
         $existing = match ($type) {
             'scenario' => $this->scenariosFor($bot),
+            'marketing' => $this->marketingFor($bot),
             'skill' => $this->skillsFor($bot),
             default => $this->toolsFor($bot),
         };
@@ -283,6 +327,7 @@ class TemplateController extends Controller
 
         $templateKey = match ($type) {
             'scenario' => 'scenario:'.$name,
+            'marketing' => 'marketing:'.$name,
             'skill' => 'skill:'.$name,
             default => $name,
         };
@@ -310,10 +355,14 @@ class TemplateController extends Controller
                 $this->settingKeyForType($type),
                 json_encode($keys, JSON_UNESCAPED_UNICODE),
             );
+
+            if ($type === 'scenario' || $type === 'skill') {
+                $this->seedRuntimeScopeTools($bot, $templateKey);
+            }
         });
 
         $status = $type === 'tool'
-            ? 'Created tool schema: '.$name.' (runtime handler still needs code)'
+            ? 'Created tool schema: '.$name.' (runtime loads it after a tools.js handler exists)'
             : 'Created: '.$name;
 
         return redirect()
@@ -595,6 +644,7 @@ class TemplateController extends Controller
             || $scopeKey === 'memory'
             || $scopeKey === 'shared_preamble'
             || str_starts_with($scopeKey, 'scenario:')
+            || str_starts_with($scopeKey, 'marketing:')
             || str_starts_with($scopeKey, 'skill:');
 
         return [
@@ -631,6 +681,21 @@ class TemplateController extends Controller
             OlBotCatalogDefaults::SCENARIOS,
             static fn (string $key): ?string => str_starts_with($key, 'scenario:')
                 ? substr($key, 9)
+                : null,
+        );
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function marketingFor(OlBotBot $bot): array
+    {
+        return $this->catalogKeys(
+            $bot,
+            'marketing_keys',
+            OlBotCatalogDefaults::MARKETING,
+            static fn (string $key): ?string => str_starts_with($key, 'marketing:')
+                ? substr($key, 10)
                 : null,
         );
     }
@@ -764,6 +829,7 @@ class TemplateController extends Controller
     {
         return match ($type) {
             'scenario' => 'scenario_keys',
+            'marketing' => 'marketing_keys',
             'skill' => 'skill_keys',
             default => 'tool_keys',
         };
@@ -786,6 +852,20 @@ class TemplateController extends Controller
             ], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)."\n";
         }
 
+        if ($type === 'marketing') {
+            return implode("\n", [
+                'Keywords: ',
+                'Active from: ',
+                'Active to: ',
+                'Move-in: today',
+                '',
+                '# '.$name,
+                '',
+                'Предложи клиенту условия этой кампании и спроси оставшиеся поля квалификации в обычном порядке.',
+                '',
+            ]);
+        }
+
         return '# '.$name."\n\n";
     }
 
@@ -797,9 +877,6 @@ class TemplateController extends Controller
     {
         if (in_array($templateKey, ['main', 'memory', 'shared_preamble'], true)) {
             return $kind === 'instruction';
-        }
-        if (in_array($templateKey, ['activate_scenario', 'make_answer', 'redirect_to_operator'], true)) {
-            return $kind === 'tool';
         }
 
         return $this->isValidScope($bot, $templateKey)
@@ -828,6 +905,17 @@ class TemplateController extends Controller
         if ($templateKey === 'skill:client_notices' && ! preg_match('/^##\s+[a-z0-9_]+/mi', $body)) {
             return 'client_notices must contain ## sections';
         }
+        if (str_starts_with($templateKey, 'marketing:')) {
+            if (! preg_match('/^Keywords:\s*\S+/mi', $body)) {
+                return 'Marketing scenario must start with Keywords:';
+            }
+            if (! preg_match('/^Active from:\s*\d{4}-\d{2}-\d{2}\s*$/mi', $body)) {
+                return 'Marketing scenario must contain Active from: YYYY-MM-DD';
+            }
+            if (! preg_match('/^Active to:\s*\d{4}-\d{2}-\d{2}\s*$/mi', $body)) {
+                return 'Marketing scenario must contain Active to: YYYY-MM-DD';
+            }
+        }
 
         return null;
     }
@@ -844,6 +932,11 @@ class TemplateController extends Controller
             $name = substr($scope, 9);
 
             return $this->isValidKey($name) && in_array($name, $this->scenariosFor($bot), true);
+        }
+        if (str_starts_with($scope, 'marketing:')) {
+            $name = substr($scope, 10);
+
+            return $this->isValidKey($name) && in_array($name, $this->marketingFor($bot), true);
         }
         if (str_starts_with($scope, 'skill:')) {
             $name = substr($scope, 6);
@@ -863,6 +956,7 @@ class TemplateController extends Controller
             $templateKey === 'main'
             || $templateKey === 'memory'
             || str_starts_with($templateKey, 'scenario:')
+            || str_starts_with($templateKey, 'marketing:')
             || str_starts_with($templateKey, 'skill:')
         ) {
             return $templateKey;
@@ -889,6 +983,9 @@ class TemplateController extends Controller
         if (str_starts_with($scope, 'scenario:')) {
             return route('ol-bot.templates.scenario', ['name' => substr($scope, 9)] + $params);
         }
+        if (str_starts_with($scope, 'marketing:')) {
+            return route('ol-bot.templates.marketing-item', ['name' => substr($scope, 10)] + $params);
+        }
         if ($scope === 'skill:runtime_gates') {
             return route('ol-bot.templates.gates', $params);
         }
@@ -914,6 +1011,7 @@ class TemplateController extends Controller
 
         return match ($type) {
             'scenario' => route('ol-bot.templates.scenario', ['bot' => $bot->slug, 'name' => $name]),
+            'marketing' => route('ol-bot.templates.marketing-item', ['bot' => $bot->slug, 'name' => $name]),
             'skill' => route('ol-bot.templates.skill', ['bot' => $bot->slug, 'name' => $name]),
             default => route('ol-bot.templates.tool', ['bot' => $bot->slug, 'name' => $name]),
         };
@@ -926,8 +1024,35 @@ class TemplateController extends Controller
     {
         return match ($type) {
             'scenario' => route('ol-bot.templates.scenarios', ['bot' => $bot->slug]),
+            'marketing' => route('ol-bot.templates.marketing', ['bot' => $bot->slug]),
             'skill' => route('ol-bot.templates.skills', ['bot' => $bot->slug]),
             default => route('ol-bot.templates.tools', ['bot' => $bot->slug]),
         };
+    }
+
+    /**
+     * Bind runtime reply and handoff tools to a newly created scenario or skill scope.
+     */
+    private function seedRuntimeScopeTools(OlBotBot $bot, string $scopeKey): void
+    {
+        $existing = OlBotScopeTool::query()
+            ->where('bot_id', $bot->id)
+            ->where('scope_key', $scopeKey)
+            ->pluck('tool_key')
+            ->all();
+        $sort = count($existing);
+        foreach (OlBotCatalogDefaults::RUNTIME_SCOPE_TOOLS as $tool) {
+            if (in_array($tool, $existing, true)) {
+                continue;
+            }
+            OlBotScopeTool::query()->create([
+                'portal_id' => (int) $bot->portal_id,
+                'bot_id' => $bot->id,
+                'scope_key' => $scopeKey,
+                'tool_key' => $tool,
+                'sort_order' => $sort,
+            ]);
+            $sort++;
+        }
     }
 }

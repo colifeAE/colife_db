@@ -33,6 +33,11 @@ final class OlBotCatalogDefaults
     /**
      * @var list<string>
      */
+    public const MARKETING = [];
+
+    /**
+     * @var list<string>
+     */
     public const SKILLS = [
         'robot_message',
         'operator_summary',
@@ -53,5 +58,17 @@ final class OlBotCatalogDefaults
         'leave_chat',
         'set_wikibot_in_chat_status',
         'set_move_in_date',
+        'activate_scenario',
+        'make_answer',
+        'redirect_to_operator',
+    ];
+
+    /**
+     * @var list<string>
+     */
+    public const RUNTIME_SCOPE_TOOLS = [
+        'activate_scenario',
+        'make_answer',
+        'redirect_to_operator',
     ];
 }

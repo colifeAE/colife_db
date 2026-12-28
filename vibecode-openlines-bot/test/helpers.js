@@ -108,6 +108,7 @@ export function botReplyActsTestStandIn(text) {
     false_period: /(?:срок|period|stay).{0,24}подходит|fits.{0,24}months?|available for (?:your )?(?:\d+\s*)?months?|you can rent for/i.test(t),
     handoff: /передаю вас|connect(?:ing)? you|специалист|оператор|перевед|specialist|operator/i.test(t)
       && !/manager will confirm|менеджер (?:уточн|подтверд)/i.test(t),
+    occupancy_confirm: /manager will confirm|менеджер (?:уточн|подтверд)/i.test(t),
     room_push: /\bshared\s+apartment\b|\bsharing\b|\bsingle\s*room\b|\bensuite\b|room in a (?:shared|coliving)|комнат/i.test(t),
     unit_unavailable: /already booked|is (?:already )?booked|забронирован|unit .{0,40}(?:booked|unavailable)|couldn'?t find that specific property|could not find that specific property/i.test(t),
     offers_catalog: /\/tproduct\/|here are options|here(?:'s| is) (?:a |an |one )?option|found (?:a |an )?(?:studio|apartment|unit)/i.test(t),

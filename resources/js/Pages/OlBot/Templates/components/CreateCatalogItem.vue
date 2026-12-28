@@ -22,6 +22,7 @@ const form = useForm({
  */
 const titleKey = computed(() => {
     if (props.type === 'scenario') return 'createScenario';
+    if (props.type === 'marketing') return 'createMarketing';
     if (props.type === 'skill') return 'createSkill';
     return 'createTool';
 });
@@ -31,6 +32,7 @@ const titleKey = computed(() => {
  */
 const hintKey = computed(() => {
     if (props.type === 'scenario') return 'createScenarioHint';
+    if (props.type === 'marketing') return 'createMarketingHint';
     if (props.type === 'skill') return 'createSkillHint';
     return 'createToolHint';
 });

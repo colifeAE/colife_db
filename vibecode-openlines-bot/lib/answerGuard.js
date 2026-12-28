@@ -9,7 +9,7 @@ import {
   upcomingClientMoveInDate,
 } from './searchApartment.js';
 import { apartmentTypeFromRooms, isSharingSearchIntent, roomsFromCatalogType } from './types.js';
-import { clientIntentFlag, clientKbQuestion, clientLanguageSwitch } from './clientIntent.js';
+import { clientIntentFlag, clientLanguageSwitch, shownTypePriceAskAmount } from './clientIntent.js';
 import olBotConfig from '../config/ol-bot.js';
 import {
   classifiedAskedKnownFields,
@@ -74,7 +74,7 @@ export function oobSharingAskDue(state) {
   if (roomIntent) return false;
   const budget = Number(state.budget);
   const min = Number(state.extras?.catalogMinPrice);
-  return budget > 0 && min > 0 && budget < min;
+  return budget > 0 && min > 0;
 }
 
 /**
@@ -443,9 +443,10 @@ export function countMissingCoreQualify(state) {
  * @returns {boolean}
  */
 export async function unansweredQualifyFlexDue(state, userTurns, slotsBefore, slotsAfter, lastBotText = '') {
-  if (lastBotText) {
+  const previousBotText = String(lastBotText || lastBotNotice(state) || '').trim();
+  if (previousBotText) {
     try {
-      await classifyBotReplyForText(state, lastBotText);
+      await classifyBotReplyForText(state, previousBotText);
     } catch (err) {
       console.error('ol-bot unanswered qualify flex classify failed', {
         error: err instanceof Error ? err.message : String(err),
@@ -464,13 +465,19 @@ export async function unansweredQualifyFlexDue(state, userTurns, slotsBefore, sl
     return false;
   }
   if (state?.extras?.qualifyRefused) return false;
-  if (lastBotAskedForUnit(state, lastBotText)) return false;
+  if (lastBotAskedForUnit(state, previousBotText)) return false;
   const botAsked = Boolean(state?.extras?.qualifyAsked)
     || (Array.isArray(state?.transcript) && state.transcript.some((line) => String(line).startsWith('Bot: ')));
   if (!botAsked) return false;
   if (!qualifySlotsChanged(slotsBefore, slotsAfter)) return true;
+  if (
+    lastAskedMissingQualifyFields(state).length
+    && qualifySearchFilterChanged(slotsBefore, slotsAfter)
+  ) {
+    return true;
+  }
   return qualifySearchFilterChanged(slotsBefore, slotsAfter)
-    && lastBotShowedCatalogOptions(state, lastBotText);
+    && lastBotShowedCatalogOptions(state, previousBotText);
 }
 
 /**
@@ -518,27 +525,6 @@ function emptySearchAnswerMatchesClassified(state, text, probe) {
     return amount > 0 && body.includes(String(amount));
   }
   return acts.roomPush || /\/tproduct\//i.test(body);
-}
-
-/**
- * Client asked a knowledge-base question that the reply must answer first.
- *
- * @param {import('./state.js').DialogState} state
- * @param {string} reply
- * @returns {string|null}
- */
-function unansweredClientKbQuestion(state, reply) {
-  const asked = clientKbQuestion(state);
-  if (!asked) return null;
-  const answered = classifiedBotReplyActs(state, reply).kbAnswered;
-  if (answered.includes(asked)) return null;
-  if (asked === 'long_stay') {
-    return 'Answer the long-stay question first from memory: stays can be 1 to 12 months. Then ask the next missing qualify field.';
-  }
-  if (asked === 'whatsapp') {
-    return 'Answer the WhatsApp question first. This is a rental dialog, not non_target. Then continue the active offer or ask the next missing qualify field.';
-  }
-  return 'Answer the discount question first from memory, then ask the next missing qualify field.';
 }
 
 /**
@@ -618,6 +604,7 @@ export function looksLikeQualifyRefusal(state) {
 export function qualifyRefusalDue(state, text) {
   void text;
   if (!looksLikeQualifyRefusal(state)) return false;
+  if (lastBotAskedForUnit(state, lastBotNotice(state))) return false;
   if ((state?.shownLinks || []).length) return false;
   const scenario = String(state?.activeScenario || state?.category || '');
   if (['non_target', 'short_term', 'postponed', 'ejari', 'corporate_accommodation'].includes(scenario)) {
@@ -767,7 +754,13 @@ export function repeatedUnansweredQualifyFields(state, text) {
   const lastAsked = new Set(lastAskedMissingQualifyFields(state));
   if (!lastAsked.size) return [];
   if (qualifyFieldMissing(state, 'move_in')) return [];
-  if (qualifySlotsChanged(state.extras?.slotsBeforeQualifyFlex, state.extras?.slotsAfterHydrate)) {
+  if (
+    qualifySlotsChanged(state.extras?.slotsBeforeQualifyFlex, state.extras?.slotsAfterHydrate)
+    && !qualifySearchFilterChanged(
+      state.extras?.slotsBeforeQualifyFlex,
+      state.extras?.slotsAfterHydrate,
+    )
+  ) {
     return [];
   }
   return qualifyFieldsAskedInText(state, t).filter((field) => lastAsked.has(field));
@@ -1157,6 +1150,21 @@ function catalogOfferClosingQuestion(state, count) {
 }
 
 /**
+ * Client lead when search left the named districts.
+ *
+ * @param {string[]|null|undefined} areas
+ * @param {string} lang
+ * @returns {string}
+ */
+export function namedAreaDroppedLead(areas, lang) {
+  const named = (Array.isArray(areas) ? areas : []).map(String).filter(Boolean).join(', ');
+  if (!named) return '';
+  if (lang === 'ru') return `В районе ${named} свободных вариантов нет. Могу предложить варианты в других районах.`;
+  if (lang === 'yue') return `${named}而家冇空置選擇。可以提供其他地區的選擇。`;
+  return `There are no free options in ${named}. I can offer options in other districts.`;
+}
+
+/**
  * Ensure the client reply opens with the closest-offer caption.
  *
  * @param {string} text
@@ -1165,7 +1173,17 @@ function catalogOfferClosingQuestion(state, count) {
  * @returns {string}
  */
 export function ensureCatalogOfferCaption(text, state, runtime) {
-  const body = String(text || '').trim();
+  let body = String(text || '').trim();
+  const areaLead = Boolean(state?.extras?.oobAreaDropped)
+    ? namedAreaDroppedLead(state.extras?.oobRequestedArea, state.language || 'en')
+    : '';
+  if (
+    areaLead
+    && !catalogCaptionPresent(body, areaLead)
+    && !/no free options in|свободных вариантов нет|冇空置選擇/i.test(body)
+  ) {
+    body = `${areaLead}\n${body}`.trim();
+  }
   const kind = catalogOfferCaptionKind(state, runtime);
   if (!kind) return body;
   const count = Number(runtime?.lastSearchCount) || (runtime?.lastSearchApartments || []).length;
@@ -1252,16 +1270,6 @@ export async function guardMakeAnswer(state, text, runtime = null) {
     };
   }
 
-  const kbMiss = unansweredClientKbQuestion(state, t);
-  if (kbMiss) {
-    return {
-      ok: false,
-      blocked: true,
-      error: 'kb_question_unanswered',
-      agentInstruction: kbMiss,
-    };
-  }
-
   if (isWaitOnlyReply(state, t)) {
     return {
       ok: false,
@@ -1273,26 +1281,59 @@ export async function guardMakeAnswer(state, text, runtime = null) {
   }
 
   if (classifiedBotReplyActs(state, t).selfBook) {
-    const missing = nextMissingQualifyNoticeKey(state);
     if (
-      missing !== 'continue_known'
-      && !clientIntentFlag(state, 'wantsBooking')
-      && !clientIntentFlag(state, 'wantsOperator')
+      clientIntentFlag(state, 'wantsBooking')
+      || clientIntentFlag(state, 'wantsOperator')
     ) {
       return {
         ok: false,
         blocked: true,
         error: 'bot_self_book',
         agentInstruction:
-          `Never offer to book or arrange viewings. Ask the next missing qualify field (${missing}).`,
+          'Never offer to book/view yourself. Call leave_chat and send skill:client_notices#handoff (terminal A). Operator handles booking.',
       };
     }
+    const missing = nextMissingQualifyNoticeKey(state);
     return {
       ok: false,
       blocked: true,
       error: 'bot_self_book',
+      agentInstruction: missing !== 'continue_known'
+        ? `Never offer to book or arrange viewings. Ask the next missing qualify field (${missing}).`
+        : 'Never offer to book or arrange viewings. Show the catalog options if they are ready and ask which option the client wants.',
+    };
+  }
+
+  const askedAmount = shownTypePriceAskAmount(state.extras?.lastClientText);
+  if (
+    (state.shownLinks || []).length
+    && askedAmount
+    && !String(t).replace(/[\s,]/g, '').includes(String(askedAmount))
+  ) {
+    return {
+      ok: false,
+      blocked: true,
+      error: 'shown_type_price_miss_required',
       agentInstruction:
-        'Never offer to book/view yourself. Call leave_chat and send skill:client_notices#handoff (terminal A). Operator handles booking.',
+        `The client asked about a type at ${askedAmount}. Answer that question and name ${askedAmount}. If no shown option has that price, say so directly. Do not change the saved budget or type. Do not search again.`,
+    };
+  }
+
+  if (
+    (state.shownLinks || []).length
+    && /\b(?:shar(?:e|ed|ing)|private|ensuite|bathroom|washroom)\b/i.test(String(state.extras?.lastClientText || ''))
+    && (
+      /\?/.test(String(state.extras?.lastClientText || ''))
+      || /\b(?:were|are|is|was|do|does|did)\b/i.test(String(state.extras?.lastClientText || ''))
+    )
+    && replyShowsCatalog(t)
+  ) {
+    return {
+      ok: false,
+      blocked: true,
+      error: 'shown_sharing_answer_required',
+      agentInstruction:
+        'The client asked whether the already shown options are shared or private. Answer that question in one or two sentences. Do not list catalog options again.',
     };
   }
 
@@ -1579,7 +1620,7 @@ export async function guardMakeAnswer(state, text, runtime = null) {
       blocked: true,
       error: 'empty_search_probe_required',
       agentInstruction: oobSharingAskDue(state)
-        ? 'Apartment types are exhausted and budget is below the general catalog minimum. Say apartments/studios do not fit, then ask ONE question about a coliving room. Do not hand off yet.'
+        ? 'Apartment types are exhausted. Say apartments/studios do not fit, then ask ONE question about a coliving room. Do not hand off yet.'
         : (probe?.kind
           ? 'Ask only the catalog-proven flex from the last search_apartments result. Do not propose a change that search did not already confirm.'
           : 'No catalog change opens options. Say once that nothing fits and hand off. Do not ask another flex.'),

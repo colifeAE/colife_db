@@ -18,7 +18,7 @@ import {
   daysToCheckinFromMoveInDate,
   extractApartmentIdsFromUrl,
   upcomingClientMoveInDate,
-  searchMoveInDate,
+  catalogMoveInSearchArgs,
   parseIsoDate,
   applyEmptySearchProbe,
   refreshEmptySearchProbe,
@@ -106,12 +106,20 @@ export async function loadScenarioNames(botId = null) {
 
 /**
  * @param {string|null|undefined} category
+ * @param {string[]|null} [allowedNames]
  * @returns {string|null}
  */
-export function scenarioForCategory(category) {
+export function scenarioForCategory(category, allowedNames = null) {
   const key = String(category || '');
+  if (!key) return null;
   const hit = Object.values(ROUTES).find((r) => r.category === key);
-  return hit ? hit.scenario : null;
+  if (hit) {
+    if (Array.isArray(allowedNames) && !allowedNames.includes(hit.scenario)) return null;
+    return hit.scenario;
+  }
+  if (!isValidScenarioKey(key)) return null;
+  if (!Array.isArray(allowedNames) || !allowedNames.includes(key)) return null;
+  return key;
 }
 
 /**
@@ -119,8 +127,10 @@ export function scenarioForCategory(category) {
  * @returns {string|null}
  */
 export function categoryForScenario(scenario) {
-  const hit = ROUTES[String(scenario || '')];
-  return hit?.category || null;
+  const key = String(scenario || '');
+  const hit = ROUTES[key];
+  if (hit) return hit.category || null;
+  return isValidScenarioKey(key) ? key : null;
 }
 
 /**
@@ -540,10 +550,12 @@ export function hydrateStateFromText(state, text, opts = {}) {
     );
     if (!stillFar || state.extras?.postponedEarlierOk) {
       state.extras.postponedEarlierOk = true;
+      if (stillFar) clearPostponedFarMoveIn(state);
       route(null);
       if (state.category === 'postponed') state.category = null;
     } else if (clientIntentFlag(state, 'affirmative')) {
       state.extras.postponedEarlierOk = true;
+      clearPostponedFarMoveIn(state);
       route(null);
       if (state.category === 'postponed') state.category = null;
     } else if (clientIntentFlag(state, 'negative')) {
@@ -592,11 +604,11 @@ export function hydrateStateFromText(state, text, opts = {}) {
       area: state.area,
       period: state.period,
       days_to_checkin: state.extras.days_to_checkin,
-      move_in_date: searchMoveInDate(state) || state.savedMoveInDate || state.routingMoveInDate,
+      ...catalogMoveInSearchArgs(state, state.savedMoveInDate || state.routingMoveInDate),
       guests: occupancyGuestCount(state) ?? undefined,
       occupancyCurrency: String(state.extras?.currency || ''),
     }, loadOfferApartments(portalId));
-    if (classified.category && canReplaceCategory(state.category, classified.category)) {
+    if (classified.category && canReplaceCategory(state.category, classified.category, allowedScenarios)) {
       state.category = classified.category;
       if (classified.category === 'out_of_budget') {
         route('out_of_budget');
@@ -609,6 +621,11 @@ export function hydrateStateFromText(state, text, opts = {}) {
         route('urgent_move_in');
       }
     }
+  }
+
+  if (!state.activeScenario && state.category) {
+    const mapped = scenarioForCategory(state.category, allowedScenarios);
+    if (mapped) route(mapped);
   }
 
   const nextMoveIn = state.routingMoveInDate || state.savedMoveInDate || null;
@@ -812,7 +829,30 @@ function applyShortTermAcceptFromTranscript(state) {
  */
 function applyPostponedFromTranscript(state) {
   if (!state?.extras?.postponedNoticeSent) return;
-  if (state.extras.postponedEarlierOk) state.extras.postponedKeepFar = false;
+  if (state.extras.postponedEarlierOk) {
+    state.extras.postponedKeepFar = false;
+    const stillFar = isPostponedMoveIn(
+      state.routingMoveInDate || state.savedMoveInDate,
+      state.extras?.postponedFromDate || computePostponedFromDate(),
+    );
+    if (stillFar) clearPostponedFarMoveIn(state);
+  }
+}
+
+/**
+ * After the client agrees to an earlier move-in, drop the far saved date.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @returns {void}
+ */
+function clearPostponedFarMoveIn(state) {
+  if (!state) return;
+  state.routingMoveInDate = null;
+  state.savedMoveInDate = null;
+  state.planningToMove = null;
+  state.extras = state.extras || {};
+  state.extras.days_to_checkin = null;
+  delete state.extras.moveInWindowEnd;
 }
 
 /**
@@ -849,18 +889,34 @@ export function greetingIntroOnly(greeting) {
 }
 
 const GREETING_OPENER_RE =
-  /^(?:hello|hi|hey|здравствуй(?:те)?|добр(?:ый|ое|ого)\s+(?:день|дня|вечер|утро)|good\s+(?:morning|afternoon|evening))(?:\s*[!.,…😊👋🙂])*[\s]*/iu;
+  /^(?:hello|hi|hey|greetings|привет|здравствуй(?:те)?|добр(?:ый|ое|ого)\s+(?:день|дня|вечер|утро)|good\s+(?:morning|afternoon|evening)|你好|您好)(?:\s+there)?(?:\s*[!！.,…😊👋🙂]+)*\s*/iu;
+
+const GREETING_THANKS_RE =
+  /^(?:thank(?:s| you) for (?:contacting|reaching out(?: to)?)|спасибо,?\s+что обратились(?:\s+в)?|多謝聯絡)[^\n.!?？]*[.!?？😊]*\s*/iu;
+
+const GREETING_WELCOME_RE =
+  /^(?:welcome to|добро пожаловать(?:\s+в)?|歡迎(?:來到)?)[^\n.!?？]*[.!?？😊]*\s*/iu;
+
+const GREETING_SELF_INTRO_RE =
+  /^(?:i(?:['’]m| am) (?:your |the )?(?:colife\b[\w\s-]*)?(?:assistant|manager)|this is (?:the )?colife\b[\w\s-]*(?:manager|assistant)|это менеджер colife\b[^\n.!?]*|я (?:ваш(?:а)? )?(?:ассистент|менеджер)(?:\s+colife\b[^\n.!?]*)?|我係[^\n。！？]*助手)[^\n.!?？。！]*[.!?？。！😊]*\s*/iu;
 
 /**
- * Drop a leading hello when the official greeting intro is already prepended.
+ * Drop a leading greeting or self-intro when the official greeting intro is already prepended.
  *
  * @param {string} text
  * @returns {string}
  */
 export function stripLeadingGreetingOpener(text) {
   let t = String(text || '').trim();
-  if (!t || !GREETING_OPENER_RE.test(t)) return t;
-  t = t.replace(GREETING_OPENER_RE, '').trim();
+  if (!t) return t;
+  let prev = '';
+  while (t && t !== prev) {
+    prev = t;
+    t = t.replace(GREETING_OPENER_RE, '').trim();
+    t = t.replace(GREETING_THANKS_RE, '').trim();
+    t = t.replace(GREETING_WELCOME_RE, '').trim();
+    t = t.replace(GREETING_SELF_INTRO_RE, '').trim();
+  }
   if (!t) return '';
   return t.charAt(0).toUpperCase() + t.slice(1);
 }
@@ -880,11 +936,10 @@ export function mergeOpeningGreeting(intro, body) {
   if (text.startsWith(head)) return text;
   const headStem = head.slice(0, Math.min(20, head.length));
   if (headStem && text.startsWith(headStem)) return text;
-  if (GREETING_OPENER_RE.test(head) && GREETING_OPENER_RE.test(text)) {
-    text = stripLeadingGreetingOpener(text);
-  }
+  text = stripLeadingGreetingOpener(text);
   if (!text) return head;
   if (text.startsWith(head)) return text;
+  if (headStem && text.startsWith(headStem)) return text;
   return `${head}\n\n${text}`;
 }
 

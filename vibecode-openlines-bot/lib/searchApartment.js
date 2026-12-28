@@ -29,6 +29,7 @@ const PREFER_CATEGORY = olBotConfig.search.preferCategory;
  * @property {string[]} [exclude_links]
  * @property {number} [days_to_checkin]
  * @property {string} [move_in_date]
+ * @property {string} [move_in_window_start]
  * @property {boolean} [areaFlexible]
  * @property {number} [guests]
  * @property {string} [occupancyCurrency]
@@ -527,6 +528,26 @@ export function searchMoveInDate(state) {
 }
 
 /**
+ * Catalog search args for the saved move-in, including the early/mid/late window start.
+ *
+ * @param {import('./state.js').DialogState|null|undefined} state
+ * @param {string|null|undefined} [fallbackDate]
+ * @returns {{ move_in_date?: string, move_in_window_start?: string }}
+ */
+export function catalogMoveInSearchArgs(state, fallbackDate = null) {
+  const moveIn = searchMoveInDate(state) || fallbackDate || undefined;
+  if (!moveIn) return {};
+  const start = upcomingClientMoveInDate(state?.savedMoveInDate || state?.routingMoveInDate);
+  if (!start || start === moveIn) return { move_in_date: moveIn };
+  const startDate = parseIsoDate(start);
+  const endDate = parseIsoDate(moveIn);
+  if (!startDate || !endDate || endDate.getTime() < startDate.getTime()) {
+    return { move_in_date: moveIn };
+  }
+  return { move_in_date: moveIn, move_in_window_start: start };
+}
+
+/**
  * Max allowed move-in for a unit (Main HK step 3): if already available → today+14,
  * else availableFrom+14.
  *
@@ -605,6 +626,80 @@ export function unitFitsMoveIn(availableFrom, moveInDdMmYyyy) {
     maxMoveIn,
     reason: null,
   };
+}
+
+/**
+ * Unit fits a move-in window when any day in [start, end] is inside the 14-day availability window.
+ *
+ * @param {string|null|undefined} availableFrom
+ * @param {string|null|undefined} startDdMmYyyy
+ * @param {string|null|undefined} endDdMmYyyy
+ * @returns {{ known: boolean, fits: boolean|null, availableFrom: string, moveIn: string|null, maxMoveIn: string|null, reason: string|null }}
+ */
+export function unitFitsMoveInWindow(availableFrom, startDdMmYyyy, endDdMmYyyy) {
+  const startRaw = String(startDdMmYyyy || '').trim() || null;
+  const endRaw = String(endDdMmYyyy || '').trim() || startRaw;
+  if (!startRaw || !endRaw || startRaw === endRaw) {
+    return unitFitsMoveIn(availableFrom, endRaw || startRaw);
+  }
+  const start = parseIsoDate(startRaw);
+  const end = parseIsoDate(endRaw);
+  if (!start || !end) return unitFitsMoveIn(availableFrom, endRaw);
+  if (start.getTime() > end.getTime()) {
+    return unitFitsMoveInWindow(availableFrom, endRaw, startRaw);
+  }
+  const availableRaw = String(availableFrom || '').trim();
+  const available = parseIsoDate(availableRaw);
+  if (!availableRaw || !available) {
+    return {
+      known: false,
+      fits: null,
+      availableFrom: availableRaw,
+      moveIn: endRaw,
+      maxMoveIn: null,
+      reason: null,
+    };
+  }
+  const maxMove = maxMoveInFromAvailability(available);
+  const maxMoveIn = formatDdMmYyyyDate(maxMove);
+  const overlapStart = Math.max(start.getTime(), available.getTime());
+  const overlapEnd = Math.min(end.getTime(), maxMove.getTime());
+  if (overlapStart <= overlapEnd) {
+    return {
+      known: true,
+      fits: true,
+      availableFrom: availableRaw,
+      moveIn: endRaw,
+      maxMoveIn,
+      reason: null,
+    };
+  }
+  return {
+    known: true,
+    fits: false,
+    availableFrom: availableRaw,
+    moveIn: endRaw,
+    maxMoveIn,
+    reason: end.getTime() < available.getTime() ? 'before_available' : 'after_max_window',
+  };
+}
+
+/**
+ * True when the unit fits the search date or any day of the named move-in window.
+ *
+ * @param {string|null|undefined} availableFrom
+ * @param {SearchApartmentsArgs} args
+ * @returns {boolean}
+ */
+function catalogUnitFitsSearchArgs(availableFrom, args) {
+  const end = args?.move_in_date;
+  const start = args?.move_in_window_start;
+  if (start && end && start !== end) {
+    const fit = unitFitsMoveInWindow(availableFrom, start, end);
+    return fit.known && fit.fits === true;
+  }
+  const moveIn = parseIsoDate(end) || new Date();
+  return availableByMoveIn(availableFrom, moveIn);
 }
 
 /**
@@ -1079,6 +1174,58 @@ export function extractStayWindow(text) {
 }
 
 /**
+ * Stay length from a saved move-in to a named checkout month.
+ *
+ * @param {string} text
+ * @param {string|null|undefined} previousDate
+ * @returns {number|undefined}
+ */
+export function extractStayUntilPeriod(text, previousDate) {
+  const raw = String(text || '');
+  const start = parseIsoDate(previousDate);
+  if (!start || !raw.trim()) return undefined;
+  if (
+    !/\b(?:until|till|through)\b/i.test(raw)
+    && !/(?:^|[^\p{L}\p{N}])(?:до|выезд)/iu.test(raw)
+  ) {
+    return undefined;
+  }
+  const monthRe = '(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|январ[ьяе]|феврал[ьяе]|март[ае]?|апрел[ьяе]|ма[йяе]|июн[ьяе]|июл[ьяе]|август[ае]?|сентябр[ьяе]|октябр[ьяе]|ноябр[ьяе]|декабр[ьяе])';
+  const hit = raw.match(new RegExp(
+    `(?:until|till|through|до)\\s+(?:around\\s+|about\\s+)?(?:(early|mid|middle|late|начал\\p{L}*|середин\\p{L}*|конц\\p{L}*|конец)\\s+(?:of\\s+)?)?${monthRe}(?:\\s+(20\\d{2}))?`,
+    'iu',
+  ));
+  if (!hit) return undefined;
+  const part = String(hit[1] || '').toLowerCase();
+  const monthName = String(hit[2] || '').toLowerCase();
+  const monthMap = [
+    ['jan', 0], ['feb', 1], ['mar', 2], ['apr', 3], ['may', 4], ['jun', 5],
+    ['jul', 6], ['aug', 7], ['sep', 8], ['oct', 9], ['nov', 10], ['dec', 11],
+    ['январ', 0], ['феврал', 1], ['март', 2], ['апрел', 3], ['ма', 4], ['июн', 5],
+    ['июл', 6], ['август', 7], ['сентябр', 8], ['октябр', 9], ['ноябр', 10], ['декабр', 11],
+  ];
+  let monthIndex = -1;
+  for (const [prefix, index] of monthMap) {
+    if (monthName.startsWith(prefix)) {
+      monthIndex = index;
+      break;
+    }
+  }
+  if (monthIndex < 0) return undefined;
+  let day = 1;
+  if (part === 'mid' || part === 'middle' || part.startsWith('середин')) day = 10;
+  else if (part === 'late' || part.startsWith('конц') || part.startsWith('конец')) day = 20;
+  const explicitYear = hit[3] ? Number(hit[3]) : null;
+  let year = explicitYear || start.getFullYear();
+  let end = new Date(year, monthIndex, Math.min(day, new Date(year, monthIndex + 1, 0).getDate()));
+  if (!explicitYear && end.getTime() <= start.getTime()) {
+    year += 1;
+    end = new Date(year, monthIndex, Math.min(day, new Date(year, monthIndex + 1, 0).getDate()));
+  }
+  return monthsBetweenStay(start, end);
+}
+
+/**
  * @param {string} text
  * @returns {number|undefined}
  */
@@ -1481,7 +1628,8 @@ export function catalogSearchLimit(state) {
 }
 
 /**
- * Other catalog types that can be offered in budget when the requested type has no exact match.
+ * Other apartment types in budget when the requested apartment type has no exact match.
+ * Room types stay out of an apartment-only search.
  *
  * @param {SearchApartmentsArgs} args
  * @returns {string[]}
@@ -1494,12 +1642,8 @@ function inBudgetFallbackTypeLabels(args) {
   /** @type {string[]} */
   const labels = [];
   if (apt.length) {
-    const maxApt = Math.max(...apt);
     for (const code of APARTMENT_TYPE_CODES) {
-      if (!apt.includes(code) && code < maxApt) labels.push(typeToLabel(code));
-    }
-    if (!share.length) {
-      labels.push(typeToLabel(10), typeToLabel(11));
+      if (!apt.includes(code)) labels.push(typeToLabel(code));
     }
   } else if (share.length) {
     if (!share.includes(10)) labels.push(typeToLabel(10));
@@ -1522,6 +1666,43 @@ function searchResultLimit(args) {
 }
 
 /**
+ * Apartment type codes that have at least one offer listing.
+ *
+ * @param {object[]} sourceApartments
+ * @returns {Set<number>}
+ */
+function presentApartmentTypeCodes(sourceApartments) {
+  const present = new Set();
+  for (const item of sourceApartments || []) {
+    if (isTestListing(item)) continue;
+    const label = String(item.type || '').toLowerCase();
+    for (const code of APARTMENT_TYPE_CODES) {
+      if (typeToLabel(code).toLowerCase() === label) present.add(code);
+    }
+  }
+  return present;
+}
+
+/**
+ * Apartment types that exist in the catalog. A requested type with no catalog units is skipped.
+ *
+ * @param {number[]|null|undefined} types
+ * @param {object[]} sourceApartments
+ * @returns {number[]}
+ */
+export function skipMissingCatalogApartmentTypes(types, sourceApartments) {
+  const codes = (Array.isArray(types) ? types : []).map(Number).filter((n) => Number.isFinite(n));
+  if (!codes.length) return codes;
+  const apt = codes.filter((code) => APARTMENT_TYPE_CODES.includes(code));
+  const share = codes.filter((code) => SHARING_TYPE_CODES.includes(code));
+  if (!apt.length) return codes;
+  const present = presentApartmentTypeCodes(sourceApartments);
+  const kept = apt.filter((code) => present.has(code));
+  if (kept.length) return [...kept, ...share];
+  return [...APARTMENT_TYPE_CODES.filter((code) => present.has(code)), ...share];
+}
+
+/**
  * @param {SearchApartmentsArgs} args
  * @param {object[]} sourceApartments
  * @returns {{ matches: object[], apartmentsPool: object[], emptyCatalog: boolean }}
@@ -1530,6 +1711,7 @@ function findMatchingApartments(args, sourceApartments) {
   if (!sourceApartments.length) {
     return { matches: [], exactCount: 0, apartmentsPool: [], emptyCatalog: true };
   }
+  args = { ...args, types: skipMissingCatalogApartmentTypes(args.types, sourceApartments) };
 
   const excludeIds = args.exclude_ids ?? [];
   const excludeLinkKeys = new Set(
@@ -1548,8 +1730,7 @@ function findMatchingApartments(args, sourceApartments) {
       return !key || !excludeLinkKeys.has(key);
     });
 
-  const moveIn = parseIsoDate(args.move_in_date) || new Date();
-  apartments = apartments.filter((item) => availableByMoveIn(item.availableFrom, moveIn));
+  apartments = apartments.filter((item) => catalogUnitFitsSearchArgs(item.availableFrom, args));
   apartments = apartments.filter((item) => catalogFitsOccupancyPrice(item, args));
 
   const areas = (args.area ?? []).filter(Boolean);
@@ -1657,7 +1838,27 @@ function findMatchingApartments(args, sourceApartments) {
     }
   };
 
-  findPerPriceAndTypes(price, types);
+  const typeCodes = (args.types || []).map(Number).filter((n) => Number.isFinite(n));
+  const aptTypeLabels = typeCodes
+    .filter((code) => APARTMENT_TYPE_CODES.includes(code))
+    .map((code) => typeToLabel(code))
+    .filter(Boolean);
+  const shareTypeLabels = typeCodes
+    .filter((code) => SHARING_TYPE_CODES.includes(code))
+    .map((code) => typeToLabel(code))
+    .filter(Boolean);
+  if (aptTypeLabels.length && shareTypeLabels.length) {
+    const roomsInBudget = apartments.some((item) => (
+      checkArea(item) && checkType(item, shareTypeLabels) && checkPrice(item, price)
+    ));
+    const aptCap = roomsInBudget ? Math.max(1, maxResults - 1) : maxResults;
+    findPerPriceAndTypes(price, aptTypeLabels, undefined, aptCap);
+    if (result.length < maxResults) {
+      findPerPriceAndTypes(price, shareTypeLabels);
+    }
+  } else {
+    findPerPriceAndTypes(price, types);
+  }
   const exactCount = result.length;
   const fallbackLabels = !args.exactOnly && !args.skipFallbackTypes && !exactCount && price
     ? inBudgetFallbackTypeLabels(args)
@@ -1729,13 +1930,30 @@ function findMatchingApartments(args, sourceApartments) {
       }
     }
     if (fallbackReady && result.length < maxResults) {
-      findPerPriceAndTypes(
-        price,
-        fallbackLabels,
-        'Different type within the requested budget.',
-        maxResults,
-        !fallbackInArea,
-      );
+      const aptFallbackLabels = fallbackLabels.filter((label) => (
+        APARTMENT_TYPE_CODES.some((code) => typeToLabel(code).toLowerCase() === String(label).toLowerCase())
+      ));
+      const shareFallbackLabels = fallbackLabels.filter((label) => (
+        SHARING_TYPE_CODES.some((code) => typeToLabel(code).toLowerCase() === String(label).toLowerCase())
+      ));
+      if (aptFallbackLabels.length) {
+        findPerPriceAndTypes(
+          price,
+          aptFallbackLabels,
+          'Different type within the requested budget.',
+          maxResults,
+          !fallbackInArea,
+        );
+      }
+      if (shareFallbackLabels.length && result.length < maxResults) {
+        findPerPriceAndTypes(
+          price,
+          shareFallbackLabels,
+          'Different type within the requested budget.',
+          maxResults,
+          !fallbackInArea,
+        );
+      }
     }
   }
 
@@ -1765,7 +1983,9 @@ function listUndatedSearchMatches(args, sourceApartments) {
     (args.exclude_links || []).map((l) => normalizeCatalogLink(l)).filter(Boolean),
   );
   const areas = (args.area ?? []).filter(Boolean);
-  const types = (args.types ?? []).map((item) => typeToLabel(item)).filter(Boolean);
+  const types = skipMissingCatalogApartmentTypes(args.types, sourceApartments)
+    .map((item) => typeToLabel(item))
+    .filter(Boolean);
   const price = args.price ?? 0;
   const period = args.period;
   return sourceApartments
@@ -1812,7 +2032,9 @@ export function catalogMoveInMissKind(args, sourceApartments, moveInDdMmYyyy) {
   let late = 0;
   let early = 0;
   for (const item of pool) {
-    const fit = unitFitsMoveIn(item.availableFrom, moveInDdMmYyyy);
+    const fit = args.move_in_window_start && moveInDdMmYyyy && args.move_in_window_start !== moveInDdMmYyyy
+      ? unitFitsMoveInWindow(item.availableFrom, args.move_in_window_start, moveInDdMmYyyy)
+      : unitFitsMoveIn(item.availableFrom, moveInDdMmYyyy);
     if (!fit.known || fit.fits) return null;
     if (fit.reason === 'after_max_window') late += 1;
     else if (fit.reason === 'before_available') early += 1;
@@ -1917,7 +2139,7 @@ export function searchQualifyFlexOffers(state, catalog, types = []) {
     types: Array.isArray(types) ? types.map(Number).filter((n) => Number.isFinite(n)) : [],
     price: Number(state?.budget) > 0 ? Number(state.budget) : 0,
     period: Number(state?.period) > 0 ? Number(state.period) : undefined,
-    move_in_date: moveIn,
+    ...catalogMoveInSearchArgs(state),
     maxResults: 3,
     exclude_links: state?.shownLinks || [],
     guests: occupancyGuestCount(state) ?? undefined,
@@ -1971,8 +2193,9 @@ export function classifyBudgetTarget(args, sourceApartments) {
   }
 
   // Absolute catalog floor (no PRICE_FLEX): below min → out_of_budget even if today/tomorrow.
-  const typeLabels = (args.types ?? []).map((item) => typeToLabel(item)).filter(Boolean);
-  const classifyMoveIn = parseIsoDate(args.move_in_date) || new Date();
+  const typeLabels = skipMissingCatalogApartmentTypes(args.types, sourceApartments)
+    .map((item) => typeToLabel(item))
+    .filter(Boolean);
   const floorPrices = sourceApartments
     .filter((item) => !isTestListing(item))
     .filter((item) => catalogFitsOccupancyPrice(item, args))
@@ -1981,7 +2204,7 @@ export function classifyBudgetTarget(args, sourceApartments) {
       const itemType = String(item.type || '').toLowerCase();
       return typeLabels.some((v) => String(v).toLowerCase() === itemType);
     })
-    .filter((item) => availableByMoveIn(item.availableFrom, classifyMoveIn))
+    .filter((item) => catalogUnitFitsSearchArgs(item.availableFrom, args))
     .map((item) => budgetPriceForSearch(item, args.period))
     .filter((n) => Number.isFinite(n) && n > 0);
   const catalogMin = floorPrices.length ? Math.min(...floorPrices) : null;
@@ -2124,8 +2347,7 @@ function emptySearchUncappedMinPrice(args, catalog) {
   const moveIn = calendarMoveInDate(args.move_in_date);
   const pool = listUndatedSearchMatches({ ...args, price: 0 }, catalog).filter((item) => {
     if (!moveIn) return true;
-    const fit = unitFitsMoveIn(item.availableFrom, moveIn);
-    return fit.known && fit.fits === true;
+    return catalogUnitFitsSearchArgs(item.availableFrom, args);
   });
   const prices = pool
     .map((item) => budgetPriceForSearch(item, args.period))
@@ -2137,7 +2359,7 @@ function emptySearchUncappedMinPrice(args, catalog) {
  * Next type filters to try after an empty search.
  *
  * @param {number[]|null|undefined} types
- * @param {{ apartmentOnly?: boolean, sharing?: boolean, guests?: number|null }} opts
+ * @param {{ apartmentOnly?: boolean, sharing?: boolean, guests?: number|null, catalog?: object[] }} opts
  * @returns {number[][]}
  */
 function emptySearchTypeCandidates(types, opts = {}) {
@@ -2151,7 +2373,10 @@ function emptySearchTypeCandidates(types, opts = {}) {
     if (current.length !== 1) return [];
     const idx = APARTMENT_TYPE_LADDER.indexOf(current[0]);
     if (idx < 0) return [];
-    return APARTMENT_TYPE_LADDER.slice(idx + 1).map((code) => [code]);
+    const present = presentApartmentTypeCodes(opts.catalog);
+    return APARTMENT_TYPE_LADDER.slice(idx + 1)
+      .filter((code) => present.has(code))
+      .map((code) => [code]);
   }
   return [];
 }
@@ -2172,7 +2397,9 @@ function probeMoveInFlex(args, catalog, dateMissKind) {
   for (const moveIn of emptySearchMoveInCandidates(args, catalog)) {
     const parsed = parseIsoDate(moveIn);
     if (!parsed) continue;
-    const hit = runEmptySearchProbeHit({ ...args, move_in_date: moveIn }, catalog);
+    const probeArgs = { ...args, move_in_date: moveIn };
+    delete probeArgs.move_in_window_start;
+    const hit = runEmptySearchProbeHit(probeArgs, catalog);
     if (!hit) continue;
     hits.push({ moveIn, hit, time: parsed.getTime() });
   }
@@ -2261,7 +2488,7 @@ export function probeEmptySearchFlex(baseArgs, catalog, opts = {}) {
   }
 
   if (!skip.has('type')) {
-    for (const types of emptySearchTypeCandidates(args.types, opts)) {
+    for (const types of emptySearchTypeCandidates(args.types, { ...opts, catalog })) {
       const hit = runEmptySearchProbeHit({ ...args, types }, catalog);
       if (!hit) continue;
       return {
@@ -2359,6 +2586,7 @@ export function applyOfferedEmptySearchFlex(searchArgs, offered) {
   if (offered.dropArea) next.area = [];
   if (offered.kind === 'move_in' && offered.moveIn) {
     next.move_in_date = offered.moveIn;
+    delete next.move_in_window_start;
   } else if (offered.kind === 'budget' && Number(offered.budget) > 0) {
     next.price = Number(offered.budget);
   }
@@ -2409,6 +2637,7 @@ export function nextEmptySearchLadderSteps(state, catalog, searchArgs, opts = {}
       || state?.category === 'sharing'
       || String(state?.apartmentType || '') === 'room',
     guests: searchArgs?.guests,
+    catalog,
   });
   const push = (step) => {
     const key = [
@@ -2462,7 +2691,10 @@ export function applyEmptySearchLadderStep(searchArgs, step) {
   if (step.dropArea) next.area = [];
   if (Number(step.period) > 0) next.period = Number(step.period);
   if (Array.isArray(step.types) && step.types.length) next.types = step.types.map(Number);
-  if (step.moveIn) next.move_in_date = String(step.moveIn);
+  if (step.moveIn) {
+    next.move_in_date = String(step.moveIn);
+    delete next.move_in_window_start;
+  }
   return next;
 }
 
@@ -2501,7 +2733,7 @@ export function nextOobRejectLadderSteps(state, catalog, searchArgs) {
   const stays = state?.extras?.oobStayConsidered
     ? []
     : emptySearchPeriodCandidates(catalog, searchArgs.period);
-  const typeSteps = oobRejectTypeSteps(state, searchArgs.types);
+  const typeSteps = oobRejectTypeSteps(state, searchArgs.types, catalog);
   const push = (step) => {
     const key = [
       step.dropArea ? '1' : '0',
@@ -2560,9 +2792,10 @@ export function nextOobRejectLadderSteps(state, catalog, searchArgs) {
  *
  * @param {import('./state.js').DialogState} state
  * @param {number[]|null|undefined} types
+ * @param {object[]} catalog
  * @returns {number[][]}
  */
-function oobRejectTypeSteps(state, types) {
+function oobRejectTypeSteps(state, types, catalog) {
   const current = Array.isArray(types) ? types.map(Number).filter((n) => Number.isFinite(n)) : [];
   if (current.some((code) => SHARING_TYPE_CODES.includes(code))) {
     if (current.length === 1 && current[0] === 10) return [[11], [10, 11]];
@@ -2576,7 +2809,10 @@ function oobRejectTypeSteps(state, types) {
   const ladder = [3, 2, 1, 0];
   const idx = ladder.indexOf(start);
   if (idx < 0) return [];
-  return ladder.slice(idx + 1).map((code) => [code]);
+  const present = presentApartmentTypeCodes(catalog);
+  return ladder.slice(idx + 1)
+    .filter((code) => present.has(code))
+    .map((code) => [code]);
 }
 
 /**
@@ -2795,9 +3031,9 @@ export function emptySearchProbeSafetyText(probe, lang, currency = '') {
   const yue = lang === 'yue';
   const money = (n) => (currency ? `${n} ${currency}` : String(n));
   if (!probe?.kind) {
-    if (ru) return 'По текущим параметрам свободных вариантов нет, и другое изменение срока, даты, бюджета или типа в каталоге тоже ничего не открывает.';
-    if (yue) return '而家呢啲條件冇空房，改租期、入住日、預算或者類型都開唔到目錄選項。';
-    return 'No options match the current filters, and changing stay, date, budget, or type does not open any catalog options either.';
+    if (ru) return 'Сейчас нет вариантов, которые подходят под эти условия.';
+    if (yue) return '而家冇符合呢啲條件嘅選擇。';
+    return 'I could not find options that fit these filters right now.';
   }
   if (probe.kind === 'period') {
     if (ru) return `По текущим параметрам свободных вариантов нет. Ближайшие варианты в каталоге — при сроке ${probe.period} мес.${probe.minPrice != null ? ` от ${money(probe.minPrice)}` : ''}. Подойдёт такой срок?`;

@@ -58,6 +58,19 @@ const MONTH_PART_EN = '(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun
 const MONTH_PART_RU = '(январ[ьяе]|феврал[ьяе]|март[ае]?|апрел[ьяе]|ма[йяе]|июн[ьяе]|июл[ьяе]|август[ае]?|сентябр[ьяе]|октябр[ьяе]|ноябр[ьяе]|декабр[ьяе])';
 
 /**
+ * English "may" followed by a pronoun is the modal verb, not the month.
+ *
+ * @param {string} text
+ * @param {RegExpExecArray|{ 0?: string, index?: number }|null|undefined} match
+ * @returns {boolean}
+ */
+function monthTokenIsModalMay(text, match) {
+  if (!/^may$/i.test(String(match?.[0] || ''))) return false;
+  const after = String(text || '').slice(Number(match.index) + String(match[0]).length);
+  return /^\s+(?:i|we|you|he|she|they|it)\b/i.test(after);
+}
+
+/**
  * @param {string} name
  * @returns {number}
  */
@@ -116,6 +129,7 @@ function ddMmYyyyFromDate(value) {
  */
 export function resolveMonthPartMoveInWindow(text) {
   const raw = String(text || '');
+  if (stayEndNotMoveIn(raw)) return null;
   if (/\d{1,2}[./-]\d{1,2}/.test(raw)) return null;
   if (new RegExp(`\\b\\d{1,2}(?:st|nd|rd|th)?\\s+${MONTH_PART_EN}\\b`, 'i').test(raw)) return null;
   if (new RegExp(`\\b${MONTH_PART_EN}\\s+\\d{1,2}(?:st|nd|rd|th)?\\b`, 'i').test(raw)) return null;
@@ -162,6 +176,79 @@ export function resolveMonthPartMoveInWindow(text) {
     start: ddMmYyyyFromDate(window.start),
     end: ddMmYyyyFromDate(window.end),
   };
+}
+
+/**
+ * Named week of a month: 1st=1–7, 2nd=8–14, 3rd=15–21, 4th=22–28, 5th=29–end, last=last 7 days.
+ *
+ * @param {string} text
+ * @returns {{ start: string, end: string }|null}
+ */
+export function resolveNamedWeekMoveInWindow(text) {
+  const raw = String(text || '');
+  if (!raw.trim()) return null;
+  if (/\d{1,2}[./-]\d{1,2}/.test(raw)) return null;
+  if (stayEndNotMoveIn(raw)) return null;
+  const monthRe = new RegExp(`(?:\\b${MONTH_PART_EN}\\b|${MONTH_PART_RU})`, 'giu');
+  const months = [];
+  let hit = monthRe.exec(raw);
+  while (hit) {
+    if (!monthTokenIsModalMay(raw, hit)) {
+      const index = monthIndexFromPartName(hit[0]);
+      if (index >= 0) months.push(index);
+    }
+    hit = monthRe.exec(raw);
+  }
+  const unique = [...new Set(months)];
+  if (unique.length !== 1) return null;
+  let week = null;
+  if (/\b(?:first|1st)\s+week\b/i.test(raw) || /перв\p{L}*\s+недел/iu.test(raw)) week = 1;
+  else if (/\b(?:second|2nd)\s+week\b/i.test(raw) || /втор\p{L}*\s+недел/iu.test(raw)) week = 2;
+  else if (/\b(?:third|3rd)\s+week\b/i.test(raw) || /треть\p{L}*\s+недел/iu.test(raw)) week = 3;
+  else if (/\b(?:fourth|4th)\s+week\b/i.test(raw) || /четверт\p{L}*\s+недел/iu.test(raw)) week = 4;
+  else if (/\b(?:fifth|5th)\s+week\b/i.test(raw) || /пят\p{L}*\s+недел/iu.test(raw)) week = 5;
+  else if (/\blast\s+week\b/i.test(raw) || /последн\p{L}*\s+недел/iu.test(raw)) week = 'last';
+  else {
+    const numbered = raw.match(/\bweek\s*(?:#|no\.?|number)?\s*([1-5])\b/i)
+      || raw.match(/недел[ьяиюе]\s*([1-5])/iu);
+    if (numbered) week = Number(numbered[1]);
+  }
+  if (week == null) return null;
+  const yearHit = raw.match(/\b(20\d{2})\b/);
+  const nextYear = /\bnext year\b/i.test(raw) || /следующ\p{L}*\s+год/iu.test(raw);
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  let year = yearHit ? Number(yearHit[1]) : today.getFullYear();
+  if (nextYear && !yearHit) year = today.getFullYear() + 1;
+  const monthIndex = unique[0];
+  const build = (valueYear) => {
+    const lastDay = new Date(valueYear, monthIndex + 1, 0).getDate();
+    if (week === 'last') {
+      return {
+        start: new Date(valueYear, monthIndex, Math.max(1, lastDay - 6)),
+        end: new Date(valueYear, monthIndex, lastDay),
+      };
+    }
+    const startDay = (Number(week) - 1) * 7 + 1;
+    if (startDay > lastDay) return null;
+    return {
+      start: new Date(valueYear, monthIndex, startDay),
+      end: new Date(valueYear, monthIndex, Math.min(Number(week) * 7, lastDay)),
+    };
+  };
+  let window = build(year);
+  if (!window) return null;
+  if (!yearHit && !nextYear && window.end.getTime() < today.getTime()) {
+    year += 1;
+    window = build(year);
+  }
+  if (!window) return null;
+  if ((yearHit || nextYear) && window.end.getTime() < today.getTime()) return null;
+  if (window.start.getTime() < today.getTime() && window.end.getTime() >= today.getTime()) {
+    window.start = today;
+  }
+  if (window.start.getTime() < today.getTime()) return null;
+  return { start: ddMmYyyyFromDate(window.start), end: ddMmYyyyFromDate(window.end) };
 }
 
 /**
@@ -219,6 +306,164 @@ export function resolveSlashMoveInDate(text) {
 }
 
 /**
+ * Listing caption or stay-end wording that must not become a client move-in.
+ *
+ * @param {string} text
+ * @returns {boolean}
+ */
+function christmasCaptionNotMoveIn(text) {
+  const t = String(text || '');
+  if (!/\b(?:christmas|xmas)\b/i.test(t) && !/рождеств/i.test(t)) return false;
+  if (/\bchristmas\s+eve\b/i.test(t) || /сочельник/i.test(t)) return false;
+  if (
+    /\b(?:around|from|at|by|on|starting)\s+(?:christmas|xmas)\b/i.test(t)
+    || /(?:около|с|к|на)\s+рождеств/i.test(t)
+    || /\b(?:move(?:-|\s)?in|moving in|arriv(?:e|ing)|check-?in).{0,48}(?:christmas|xmas)\b/i.test(t)
+    || /\b(?:christmas|xmas).{0,48}(?:move(?:-|\s)?in|moving in|arriv(?:e|ing)|check-?in)\b/i.test(t)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Checkout or stay-until date is not a new move-in.
+ *
+ * @param {string} text
+ * @returns {boolean}
+ */
+function stayEndNotMoveIn(text) {
+  const t = String(text || '');
+  if (
+    !/\b(?:until|till|through|checkout|check-out|leave on|leaving|moving out|lease end)\b/i.test(t)
+    && !/(?:выезд|съезд|окончани[ея] аренды)/i.test(t)
+  ) {
+    return false;
+  }
+  if (
+    /\b(?:from|starting|check-?in)\b/i.test(t)
+    || /\b(?:i|we)\s+(?:(?:am|are|will|would|'ll)\s+)?(?:arriv(?:e|ing)|move(?:-|\s)?in|moving in)\b/i.test(t)
+    || /(?:заезд|переезд)/i.test(t)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Client asked to move in immediately.
+ *
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function clientAskedAsapMoveIn(text) {
+  const t = String(text || '');
+  return /\b(?:asap|as soon as possible|immediately|right away)\b/i.test(t)
+    || /как можно скорее|срочно/i.test(t);
+}
+
+/**
+ * Named month or month range without a day: 1st of the first month.
+ *
+ * @param {string} text
+ * @returns {{ start: string, end: string }|null}
+ */
+export function resolveNamedMonthMoveInWindow(text) {
+  const raw = String(text || '');
+  if (!raw.trim()) return null;
+  if (/\d{1,2}[./-]\d{1,2}/.test(raw)) return null;
+  if (new RegExp(`\\b\\d{1,2}(?:st|nd|rd|th)?\\s+${MONTH_PART_EN}\\b`, 'i').test(raw)) return null;
+  if (new RegExp(`\\b${MONTH_PART_EN}\\s+\\d{1,2}(?:st|nd|rd|th)?\\b`, 'i').test(raw)) return null;
+  if (/\b(?:during|around|approximately|approx\.?)\b/i.test(raw) || /(?:в течение|около|примерно)/i.test(raw)) {
+    return null;
+  }
+  if (/\b(?:q[1-4]|quarter)\b/i.test(raw) || /квартал/i.test(raw)) return null;
+  if (stayEndNotMoveIn(raw)) return null;
+  if (resolveEndOfMonthMoveInDate(raw)) return null;
+  const monthRe = new RegExp(`(?:\\b${MONTH_PART_EN}\\b|${MONTH_PART_RU})`, 'giu');
+  const months = [];
+  let hit = monthRe.exec(raw);
+  while (hit) {
+    if (!monthTokenIsModalMay(raw, hit)) {
+      const index = monthIndexFromPartName(hit[0]);
+      if (index >= 0) months.push(index);
+    }
+    hit = monthRe.exec(raw);
+  }
+  if (!months.length) return null;
+  const unique = [...new Set(months)];
+  const yearHit = raw.match(/\b(20\d{2})\b/);
+  const nextYear = /\bnext year\b/i.test(raw) || /следующ\p{L}*\s+год/iu.test(raw);
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  let year = yearHit ? Number(yearHit[1]) : today.getFullYear();
+  if (nextYear && !yearHit) year = today.getFullYear() + 1;
+  const startMonth = unique[0];
+  const endMonth = unique[unique.length - 1];
+  const range = unique.length > 1;
+  const build = (valueYear) => {
+    const start = new Date(valueYear, startMonth, 1);
+    const end = range
+      ? new Date(valueYear + (endMonth < startMonth ? 1 : 0), endMonth + 1, 0)
+      : new Date(valueYear, startMonth, 1);
+    const monthEnd = new Date(valueYear + (endMonth < startMonth ? 1 : 0), endMonth + 1, 0);
+    return { start, end, monthEnd };
+  };
+  let window = build(year);
+  if (!yearHit && !nextYear && window.monthEnd.getTime() < today.getTime()) {
+    year += 1;
+    window = build(year);
+  }
+  if ((yearHit || nextYear) && window.monthEnd.getTime() < today.getTime()) return null;
+  if (window.start.getTime() < today.getTime() && window.monthEnd.getTime() >= today.getTime()) {
+    return {
+      start: ddMmYyyyFromDate(today),
+      end: ddMmYyyyFromDate(range ? window.end : today),
+    };
+  }
+  if (window.start.getTime() < today.getTime()) return null;
+  return { start: ddMmYyyyFromDate(window.start), end: ddMmYyyyFromDate(window.end) };
+}
+
+/**
+ * End of a named month, or end of year: last calendar day.
+ *
+ * @param {string} text
+ * @returns {string|null}
+ */
+export function resolveEndOfMonthMoveInDate(text) {
+  const raw = String(text || '');
+  if (!raw.trim()) return null;
+  if (stayEndNotMoveIn(raw)) return null;
+  if (/\b(?:discount|promo)\b/i.test(raw) || /скидк/i.test(raw)) return null;
+  if (/\b(?:during|around|approximately|approx\.?)\b/i.test(raw) || /(?:в течение|около|примерно)/i.test(raw)) {
+    return null;
+  }
+  const eoy = /\b(?:eoy|end of (?:the )?year)\b/i.test(raw) || /конец года|к концу года/i.test(raw);
+  const monthHit = raw.match(new RegExp(
+    `(?:\\bend of\\s+(?:the\\s+)?|\\bby (?:the )?end of\\s+(?:the\\s+)?|\\bat the end of\\s+(?:the\\s+)?|(?:в конце|к концу|конец)\\s+)(?:${MONTH_PART_EN}|${MONTH_PART_RU})(?:\\s+(20\\d{2}))?`,
+    'iu',
+  ));
+  if (!eoy && !monthHit) return null;
+  const monthIndex = eoy && !monthHit ? 11 : monthIndexFromPartName(monthHit?.[1] || monthHit?.[2] || '');
+  if (monthIndex < 0) return null;
+  const yearHit = (monthHit?.[3] || raw.match(/\b(20\d{2})\b/)?.[1]) ?? null;
+  const nextYear = /\bnext year\b/i.test(raw) || /следующ\p{L}*\s+год/iu.test(raw);
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  let year = yearHit ? Number(yearHit) : today.getFullYear();
+  if (nextYear && !yearHit) year = today.getFullYear() + 1;
+  let last = new Date(year, monthIndex + 1, 0);
+  if (!yearHit && !nextYear && last.getTime() < today.getTime()) {
+    year += 1;
+    last = new Date(year, monthIndex + 1, 0);
+  }
+  if ((yearHit || nextYear) && last.getTime() < today.getTime()) return null;
+  if (last.getTime() < today.getTime()) return null;
+  return ddMmYyyyFromDate(last);
+}
+
+/**
  * Apply deterministic date rules after the model or test hook.
  *
  * @param {string} text
@@ -230,8 +475,43 @@ export function finalizeClientMoveInExtract(text, modelDate) {
   if (slash?.ambiguous) return { moveInDate: null, moveInWindowEnd: null };
   if (slash?.date) return { moveInDate: slash.date, moveInWindowEnd: null };
   if (slash && !slash.date) return { moveInDate: null, moveInWindowEnd: null };
+  if (stayEndNotMoveIn(text)) {
+    return { moveInDate: null, moveInWindowEnd: null };
+  }
+  if (clientAskedAsapMoveIn(text) && !/\b\d{1,2}(?:st|nd|rd|th)?\b/.test(String(text || ''))) {
+    const today = new Date();
+    return {
+      moveInDate: ddMmYyyyFromDate(new Date(today.getFullYear(), today.getMonth(), today.getDate())),
+      moveInWindowEnd: null,
+    };
+  }
+  if (christmasCaptionNotMoveIn(text)) {
+    const monthWindow = resolveMonthPartMoveInWindow(text);
+    if (monthWindow) return { moveInDate: monthWindow.start, moveInWindowEnd: monthWindow.end };
+    const weekWindow = resolveNamedWeekMoveInWindow(text);
+    if (weekWindow) return { moveInDate: weekWindow.start, moveInWindowEnd: weekWindow.end };
+    const namedMonth = resolveNamedMonthMoveInWindow(text);
+    if (namedMonth) {
+      return {
+        moveInDate: namedMonth.start,
+        moveInWindowEnd: namedMonth.end !== namedMonth.start ? namedMonth.end : null,
+      };
+    }
+    return { moveInDate: null, moveInWindowEnd: null };
+  }
   const window = resolveMonthPartMoveInWindow(text);
   if (window) return { moveInDate: window.start, moveInWindowEnd: window.end };
+  const weekWindow = resolveNamedWeekMoveInWindow(text);
+  if (weekWindow) return { moveInDate: weekWindow.start, moveInWindowEnd: weekWindow.end };
+  const endOfMonth = resolveEndOfMonthMoveInDate(text);
+  if (endOfMonth) return { moveInDate: endOfMonth, moveInWindowEnd: null };
+  const namedMonth = resolveNamedMonthMoveInWindow(text);
+  if (namedMonth) {
+    return {
+      moveInDate: namedMonth.start,
+      moveInWindowEnd: namedMonth.end !== namedMonth.start ? namedMonth.end : null,
+    };
+  }
   return { moveInDate: modelDate || null, moveInWindowEnd: null };
 }
 
@@ -276,6 +556,12 @@ export function moveInExtractFewShots(todayIso) {
     { role: 'assistant', content: '{"move_in_date":null}' },
     { role: 'user', content: 'Christmas\nHi Kate! I have immediate availability' },
     { role: 'assistant', content: '{"move_in_date":null}' },
+    { role: 'user', content: 'Christmas' },
+    { role: 'assistant', content: '{"move_in_date":null}' },
+    { role: 'user', content: 'christmas as soon as possible' },
+    { role: 'assistant', content: JSON.stringify({ move_in_date: todayIso }) },
+    { role: 'user', content: 'I will stay until around mid May' },
+    { role: 'assistant', content: '{"move_in_date":null}' },
     { role: 'user', content: '15k from 1 February' },
     { role: 'assistant', content: JSON.stringify({ move_in_date: isoFromDate(febFirst) }) },
     { role: 'user', content: 'конец декабря' },
@@ -310,10 +596,16 @@ function completionText(content) {
  * @returns {boolean}
  */
 function clientNamedMonthOrNumericDate(text) {
-  return /\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|christmas|xmas|new year)\b/i.test(text)
-    || /(?:январ|феврал|март|апрел|ма[йя]|июн|июл|август|сентябр|октябр|ноябр|декабр|рождеств|новый год)/i.test(text)
-    || /\d{1,2}[./-]\d{1,2}/.test(text)
-    || /月/.test(text);
+  const raw = String(text || '');
+  const monthRe = /\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|christmas|xmas|new year)\b/gi;
+  let hit = monthRe.exec(raw);
+  while (hit) {
+    if (!monthTokenIsModalMay(raw, hit)) return true;
+    hit = monthRe.exec(raw);
+  }
+  return /(?:январ|феврал|март|апрел|ма[йя]|июн|июл|август|сентябр|октябр|ноябр|декабр|рождеств|новый год)/i.test(raw)
+    || /\d{1,2}[./-]\d{1,2}/.test(raw)
+    || /月/.test(raw);
 }
 
 /**
@@ -410,9 +702,9 @@ export async function extractClientMoveInDate(input) {
           'Chinese dates such as 十二月二十日 or 1月15日 are named move-in days.',
           'A named weekday with this or next is the next occurrence of that weekday, including next week if this week\'s day already passed. A bare weekday without this or next is null.',
           'A client budget plus a named day, such as 15k from 1 Feb, is still a move-in date. Apartment availability is not. A listing or host caption such as immediate availability, Hi Kate, or Christmas next to availability is apartment availability, not the client move-in.',
-          'Christmas or around Christmas: 25 December, but only when the client is naming their own move-in. Christmas Eve: 24 December. New Year: 1 January. before Christmas: null.',
+          'Christmas or around Christmas: 25 December, but only when the client is naming their own move-in. If the message says ASAP, immediately, or as soon as possible, return today even when Christmas is also written. Christmas Eve: 24 December. New Year: 1 January. before Christmas: null.',
           'Around or approximately a named day still uses that named day. Around or approximately a named month without a day, such as around April next year, is null. Use the start date of a stay range for both routing and search.',
-          'End of a named month, конец месяца, в конце месяца, EOY, or end of year: last day of that month or 31 December. Beginning, first week, 1st week, anytime, in, from, starting, or a bare month name without a day: the 1st. Next month: the 1st of the following month.',
+          'End of a named month, конец месяца, в конце месяца, EOY, or end of year: last day of that month or 31 December. Beginning, anytime, in, from, starting, or a bare month name without a day: the 1st. A range of named months without a day, such as July or August 2027, is the 1st of the first named month. Next month: the 1st of the following month. First, 1st, second, 2nd, third, 3rd, fourth, 4th, or last week of a named month: the first day of that week.',
           'Early or ранний named month without a day: the 1st of that month. Mid, middle, or середина: the 10th. Late or поздний: the 20th. During a named month without a day: null. Q1 or a quarter without a day: null. next week, this weekend, soon, after New Year, after Christmas: null.',
           previousDate
             ? 'If the client names only a day, use the saved month, not the current month. Keep that saved month when the day is still today or later. Use the month after the saved month only when that day in the saved month has already passed.'

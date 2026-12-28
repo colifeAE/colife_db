@@ -16,6 +16,7 @@ const items = [
     { id: 'memory', href: '/ol-bot/templates/memory', labelKey: 'navMemory' },
     { id: 'gates', href: '/ol-bot/templates/gates', labelKey: 'navGates' },
     { id: 'scenarios', href: '/ol-bot/templates/scenarios', labelKey: 'navScenarios' },
+    { id: 'marketing', href: '/ol-bot/templates/marketing', labelKey: 'navMarketing' },
     { id: 'skills', href: '/ol-bot/templates/skills', labelKey: 'navSkills' },
     { id: 'tools', href: '/ol-bot/templates/tools', labelKey: 'navTools' },
     { id: 'sandbox', href: '/ol-bot/sandbox', labelKey: 'navSandbox' },
