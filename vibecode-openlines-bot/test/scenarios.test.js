@@ -892,6 +892,28 @@ test('saved move-in from turn meta survives an unparsed client phrase', async ()
   assert.equal(qualifyFiltersFromState(state).routingMoveInDate, '31-12-2026');
 });
 
+test('saved marketing move-in flag survives turn restore', async () => {
+  const { applyPersistedQualifyFilters, qualifyFiltersFromState } = await import('../lib/analytics.js');
+  const state = createDialogState();
+  state.extras.marketingScenario = 'christmas';
+  state.extras.marketingMoveIn = true;
+  const restored = createDialogState();
+  applyPersistedQualifyFilters(restored, { filters: qualifyFiltersFromState(state) });
+  assert.equal(restored.extras.marketingScenario, 'christmas');
+  assert.equal(restored.extras.marketingMoveIn, true);
+});
+
+test('second bare reject after offer feedback asks the next pack', () => {
+  const state = createDialogState();
+  state.shownLinks = ['https://colife.hk/tproduct/1'];
+  hydrateClientTurn(state, 'нет');
+  assert.equal(state.extras.awaitingOfferFeedback, true);
+  assert.equal(state.extras.offerFeedbackDone, false);
+  hydrateClientTurn(state, 'нет');
+  assert.equal(state.extras.offerFeedbackDone, true);
+  assert.equal(state.extras.awaitingOfferFeedback, false);
+});
+
 test('OOB ladder flags survive turn restore', async () => {
   const { applyPersistedQualifyFilters, qualifyFiltersFromState } = await import('../lib/analytics.js');
   const state = createDialogState();

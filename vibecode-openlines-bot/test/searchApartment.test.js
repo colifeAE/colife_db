@@ -214,6 +214,21 @@ test('extractApartmentIdsFromUrl handles HK and AE tproduct links', async () => 
     '[url=https://colife.hk/tproduct/584019147253-single-room-mei-sun-lau-hku]https://colife.hk/tproduct/584019147253-single-room-mei-sun-lau-hku[/url]',
   );
   assert.ok(mergeSearchExcludeIds(state).includes(584019147253));
+  setApartmentsCache([
+    {
+      uid: '328909883953',
+      apartmentId: 328909883953,
+      title: 'Studio Sai Ying Pun',
+      link: 'https://colife.hk/tproduct/328909883953-studio-sai-ying-pun',
+      type: 'Studio',
+      price: 12000,
+    },
+  ], 2);
+  const hk = { extras: { portalId: 2 }, excludeIds: [], shownLinks: [] };
+  rememberShownCatalogFromText(hk, 'see https://colife.hk/tproduct/123456789-invented-unit');
+  assert.deepEqual(hk.shownLinks, []);
+  rememberShownCatalogFromText(hk, 'see https://colife.hk/tproduct/328909883953-studio-sai-ying-pun');
+  assert.equal(hk.shownLinks.length, 1);
   assert.equal(
     state.shownLinks.some((link) => String(link).includes('[/url')),
     false,

@@ -1,8 +1,8 @@
 # GREEN-API × Bitrix24 (дополнительное решение)
 
-> **Не основная цель репозитория.** Адаптер WhatsApp → Контакт-центр / Открытые линии. Не смешивать с DB-sync SPA 144/167/183, Wazzup/ChatApp monitoring, Open Lines Source, OL Bot.
+> **Не основная цель репозитория.** Адаптер WhatsApp и Telegram → Контакт-центр / Открытые линии. Не смешивать с DB-sync SPA 144/167/183, Wazzup/ChatApp monitoring, Open Lines Source, OL Bot.
 
-Официальный NestJS-адаптер [green-api/greenapi-integration-bitrix24](https://github.com/green-api/greenapi-integration-bitrix24) лежит в `greenapi-bitrix24/` (без вложенного `.git`, контролируется этим репо).
+Официальный NestJS-адаптер [green-api/greenapi-integration-bitrix24](https://github.com/green-api/greenapi-integration-bitrix24) лежит в `greenapi-bitrix24/` (без вложенного `.git`, контролируется этим репо). WhatsApp и Telegram используют один HTTP API GREEN-API; канал инстанса берётся из `getSettings.typeInstance`.
 
 ## URL
 
@@ -16,10 +16,10 @@
 ## Flow
 
 ```
-WhatsApp ↔ GREEN-API instance
+WhatsApp / Telegram ↔ GREEN-API instance
   ↔ greenapi-bitrix24 (Nest, :3000) ↔ nginx green.colifeb24apps.com
   ↔ Bitrix24 Контакт-центр / Открытые линии (входящие + ответы)
-  ↔ Bitrix24 CRM: кнопка/вкладка (CRM_*_DETAIL_ACTIVITY + CRM_*_DETAIL_TAB) + messageservice
+  ↔ Bitrix24 CRM: кнопка/вкладка GREEN-API → окно выбора линии → чат OL
 ```
 
 ## Runtime
@@ -38,6 +38,13 @@ WhatsApp ↔ GREEN-API instance
 
 Instance ID / API Token Green вводятся в UI Контакт-центра после установки приложения, не в Laravel `.env`.
 
+Коннекторы:
+
+- `greenapi_whatsapp` — GREEN-API WhatsApp
+- `greenapi_telegram` — GREEN-API Telegram
+
+Одна открытая линия = один инстанс. WhatsApp-инстанс сохраняется только в WhatsApp-коннектор, Telegram — только в Telegram-коннектор.
+
 ## Локальное приложение Bitrix24
 
 На тестовом портале (Dubai или ГК): **Разработчикам → Локальное приложение** (серверное):
@@ -45,18 +52,19 @@ Instance ID / API Token Green вводятся в UI Контакт-центра
 - Права: Открытые линии, Контакт-центр, Чат и уведомления, CRM, **Служба сообщений (`messageservice`)**, **Встраивание приложений (`placement`)**
 - URL приложения / установки — см. таблицу выше
 - После сохранения: скопировать client_id/secret в `.env` адаптера → `supervisorctl restart colife-greenapi`
-- Открыть приложение / переустановить → Контакт-центр → **GREEN-API WhatsApp** → Instance ID + Token
-- После добавления `messageservice` / `placement` снова открыть приложение (bootstrap)
+- Открыть приложение / переустановить → Контакт-центр → **GREEN-API WhatsApp** или **GREEN-API Telegram** → Instance ID + Token
+- После добавления `messageservice` / `placement` / Telegram-коннектора снова открыть приложение (bootstrap)
 
 ## Писать первым из CRM
 
-1. В карточке сделки/контакта:
-   - кнопка **GREEN-API WhatsApp** над таймлайном (рядом с WAZZUP/ChatApp / в **Еще**);
-   - вкладка **GREEN-API WhatsApp** в ряду вкладок (как WAZZUP/ChatApp).
-2. Выбрать телефон контакта (или ввести вручную) → текст → Отправить.
-3. Сообщение уходит в WhatsApp **через открытую линию** (коннектор `greenapi_whatsapp`, линия 242), открывает чат OL и **привязывает его к сделке/контакту в таймлайне** (на линии должен быть CRM=Y).
-4. Также доступен провайдер `greenapi_wa` в таймлайне через **Сообщение / SMS/WhatsApp** (без OL).
-5. Ответ клиента → та же открытая линия 242.
+1. В карточке сделки/контакта/лида/компании:
+   - кнопка **GREEN-API** над таймлайном;
+   - вкладка **GREEN-API** в ряду вкладок.
+2. В окне выбрать линию GREEN-API. Номера берутся из текущей карточки, вручную не вводятся.
+3. У каждого номера иконка канала выбранной линии. Перед показом номер проверяется: WhatsApp — `checkWhatsapp`, Telegram — `checkAccount`. Недоступный номер — серая неактивная иконка. Если линия не авторизована или проверка не удалась, окно показывает ошибку.
+4. Клик по активной иконке создаёт или находит чат открытой линии, сразу привязывает его к текущей сущности CRM и открывает штатный мессенджер Bitrix. Текст клиенту из этого окна не отправляется. Существующий чат ищется по открытым линиям текущей карточки, контактов и компаний с тем же номером и сделок этих контактов. При открытии из лида дополнительно смотрятся лиды с тем же номером. `USER_CODE` Bitrix имеет вид `connector|line|externalChatId|bitrixUserId`, поэтому поиск по телефону в четвёртой части не используется. Если чат уже есть, в том числе после закрытой сессии, открывается он же. Служебное входящее, которым создаётся новый чат, сразу удаляется из открытой линии. Контекст, проверка номера и открытие чата требуют access token текущего сотрудника Bitrix. Виджет берёт токен через `BX24.getAuth` и обновляет его через `BX24.refreshAuth`, если токена нет или срок истёк.
+5. Оператор пишет уже в открытой линии. Исходящие маршрутизируются строго по линии.
+6. Также доступен провайдер `greenapi_wa` в таймлайне через **Сообщение / SMS/WhatsApp** (без OL).
 
 Handler виджета: `/crm/whatsapp` (`CRM_*_DETAIL_ACTIVITY` + `CRM_*_DETAIL_TAB`). Handler SMS: `/webhooks/messageservice`.
 

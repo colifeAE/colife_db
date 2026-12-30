@@ -69,11 +69,22 @@ export function shownTypePriceAskAmount(text) {
 }
 
 /**
+ * Accept a model flag, including yes and a non-empty reason string.
+ *
  * @param {unknown} value
  * @returns {boolean}
  */
-function flagTrue(value) {
-  return value === true || value === 1 || value === '1' || value === 'true';
+export function flagTrue(value) {
+  if (value === true || value === 1) return true;
+  if (value === false || value === 0 || value == null) return false;
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    if (!normalized || normalized === 'false' || normalized === '0' || normalized === 'no') {
+      return false;
+    }
+    return true;
+  }
+  return Boolean(value);
 }
 
 /**

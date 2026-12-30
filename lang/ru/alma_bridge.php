@@ -113,6 +113,7 @@ return [
         'contract_sync_ok' => 'Синхронизация контракта успешна',
         'contract_recreated_archive' => 'Контракт пересоздан после снятия archive',
         'contract_recreated_usage' => 'Контракт пересоздан после ошибки archive usage',
+        'contract_recreated_client' => 'Контракт пересоздан после смены контакта',
         'contract_create_conflict_update' => 'Конфликт create контракта, выполняем update',
         'contract_sync_failed' => 'Webhook: ошибка синхронизации tenant-контракта',
         'contract_comment_failed' => 'Не удалось добавить success-комментарий Bitrix по контракту',

@@ -727,6 +727,15 @@ test('short term accept confirm keeps only agreement to 30 days', async () => {
   setShortTermAcceptConfirmTestHook(null);
 });
 
+test('qualify extract accepts a named offer reject reason string', () => {
+  const named = validateClientQualifyExtract('I do not like these places', {
+    offer_reject: true,
+    offer_reject_reason: 'area',
+  });
+  assert.equal(named.clientIntent.offerReject, true);
+  assert.equal(named.clientIntent.offerRejectReason, true);
+});
+
 test('offer reject reason confirm keeps only a named refusal reason', async () => {
   setOfferRejectReasonConfirmTestHook(() => ({ offer_reject_reason: false }));
   const bare = await confirmClientOfferRejectReason({
@@ -773,6 +782,13 @@ test('housing both confirm rejects an apartments-or-rooms availability question'
     text: 'Are there full apartments available or just rooms?',
   });
   assert.equal(question.housingBoth, false);
+  setHousingBothConfirmTestHook(() => ({ housing_both: false }));
+  const priceAsk = await confirmClientHousingBoth({
+    apiKey: 'test',
+    model: 'test',
+    text: 'How much for room? And how much for apartment?',
+  });
+  assert.equal(priceAsk.housingBoth, false);
   setHousingBothConfirmTestHook(() => ({ housing_both: true }));
   const want = await confirmClientHousingBoth({
     apiKey: 'test',

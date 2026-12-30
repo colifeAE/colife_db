@@ -1,12 +1,11 @@
 import { Injectable, OnModuleInit } from "@nestjs/common";
 import { PrismaClient, User, Instance, Prisma, InstanceState } from "@prisma/client";
-import { StorageProvider } from "@green-api/greenapi-integration";
 import { UserCreateData, UserUpdateData } from "../types";
 
 @Injectable()
 export class PrismaService
 	extends PrismaClient
-	implements OnModuleInit, StorageProvider<User, Instance, UserCreateData, UserUpdateData> {
+	implements OnModuleInit {
 
 	async onModuleInit() {
 		await this.$connect();

@@ -18,24 +18,31 @@ import {
 	WebhookProcessResult,
 } from "../types";
 import { Bitrix24WebhookDto } from "./dto/bitrix24-webhook.dto";
-import type { Instance, User } from "@prisma/client";
+import type { ChannelType, Instance, InstanceState, User } from "@prisma/client";
 import { MESSAGE_SERVICE_SENDER_CODE } from "../oauth/oauth.service";
+import {
+	channelTypeForConnector,
+	connectorIdForChannel,
+	crmEntityTypeFromId,
+	type GreenApiChannelType,
+} from "../greenapi/connectors";
 
 @Injectable()
 export class Bitrix24Service extends BaseAdapter<
 	Bitrix24WebhookDto,
 	Bitrix24PlatformMessage,
 	User,
-	Instance
+	any
 > {
 	private readonly logger = GreenApiLogger.getInstance(Bitrix24Service.name);
+	private readonly availabilityCache = new Map<string, {available: boolean; chatId: string; expiresAt: number}>();
 
 	constructor(
 		protected readonly bitrix24Transformer: Bitrix24Transformer,
 		protected readonly prisma: PrismaService,
 		private readonly configService: ConfigService,
 	) {
-		super(bitrix24Transformer, prisma);
+		super(bitrix24Transformer, prisma as any);
 	}
 
 	private async refreshAccessToken(user: User): Promise<string> {
@@ -80,6 +87,7 @@ export class Bitrix24Service extends BaseAdapter<
 	): Promise<unknown> {
 		const user = await this.prisma.findUser(portalDomain);
 		let token = accessToken || user?.accessToken;
+		const canRefreshAppToken = !accessToken;
 
 		if (!token) {
 			throw new IntegrationError(`No access token for portal ${portalDomain}`, "UNAUTHORIZED");
@@ -92,7 +100,7 @@ export class Bitrix24Service extends BaseAdapter<
 			const response = await axios.post(url, params);
 
 			if (response.data.error) {
-				if (response.data.error === "expired_token" && retryCount === 0 && user?.refreshToken) {
+				if (response.data.error === "expired_token" && retryCount === 0 && canRefreshAppToken && user?.refreshToken) {
 					this.logger.warn(`Token expired for ${portalDomain}, attempting refresh...`);
 
 					try {
@@ -103,12 +111,19 @@ export class Bitrix24Service extends BaseAdapter<
 						throw new IntegrationError("Authentication failed - please reinstall the app", "UNAUTHORIZED");
 					}
 				}
-				throw new Error(`Bitrix24 API Error: ${response.data.error_description || response.data.error}`);
+				throw new IntegrationError(
+					`Bitrix24 API Error: ${response.data.error_description || response.data.error}`,
+					String(response.data.error),
+					response.status,
+				);
 			}
 
 			return response.data.result;
 		} catch (error: any) {
-			if (error.response?.status === 401 && retryCount === 0 && user?.refreshToken) {
+			if (error instanceof IntegrationError) {
+				throw error;
+			}
+			if (error.response?.status === 401 && retryCount === 0 && canRefreshAppToken && user?.refreshToken) {
 				this.logger.warn(`HTTP 401 error for ${portalDomain}, attempting token refresh...`);
 				try {
 					const newToken = await this.refreshAccessToken(user);
@@ -120,9 +135,76 @@ export class Bitrix24Service extends BaseAdapter<
 			}
 
 			this.logger.error(`Bitrix24 API call failed: ${method}`, error.response?.data || error.message);
+			const bitrixError = error.response?.data?.error;
 			throw new IntegrationError(
-				`Bitrix24 API call failed: ${error.message}`,
-				"BITRIX24_API_ERROR",
+				`Bitrix24 API call failed: ${error.response?.data?.error_description || error.message}`,
+				typeof bitrixError === "string" ? bitrixError : "BITRIX24_API_ERROR",
+				error.response?.status || 500,
+			);
+		}
+	}
+
+	/**
+	 * Calls a Bitrix24 REST 3.0 method.
+	 */
+	private async callBitrix24RestV3(
+		portalDomain: string,
+		method: string,
+		params: Record<string, any> = {},
+		accessToken?: string,
+		retryCount: number = 0,
+	): Promise<unknown> {
+		const user = await this.prisma.findUser(portalDomain);
+		let token = accessToken || user?.accessToken;
+		const canRefreshAppToken = !accessToken;
+
+		if (!token) {
+			throw new IntegrationError(`No access token for portal ${portalDomain}`, "UNAUTHORIZED");
+		}
+
+		try {
+			const url = `https://${portalDomain}/rest/api/${method}?auth=${token}`;
+			this.logger.debug(`Calling Bitrix24 REST 3.0 method: ${method}`, {url, params});
+
+			const response = await axios.post(url, params);
+			const errorPayload = response.data?.error;
+			if (errorPayload) {
+				const errorCode = typeof errorPayload === "string" ? errorPayload : errorPayload.code;
+				const errorMessage = typeof errorPayload === "string"
+					? (response.data.error_description || errorPayload)
+					: (errorPayload.message || errorCode);
+				if (errorCode === "expired_token" && retryCount === 0 && canRefreshAppToken && user?.refreshToken) {
+					const newToken = await this.refreshAccessToken(user);
+					return this.callBitrix24RestV3(portalDomain, method, params, newToken, retryCount + 1);
+				}
+				throw new IntegrationError(
+					`Bitrix24 API Error: ${errorMessage}`,
+					typeof errorCode === "string" ? errorCode : "BITRIX24_API_ERROR",
+					response.status,
+				);
+			}
+
+			return response.data.result;
+		} catch (error: any) {
+			if (error instanceof IntegrationError) {
+				throw error;
+			}
+			if (error.response?.status === 401 && retryCount === 0 && canRefreshAppToken && user?.refreshToken) {
+				try {
+					const newToken = await this.refreshAccessToken(user);
+					return this.callBitrix24RestV3(portalDomain, method, params, newToken, retryCount + 1);
+				} catch (refreshError) {
+					this.logger.error(`Token refresh failed for ${portalDomain}:`, refreshError);
+					throw new IntegrationError("Authentication failed - please reinstall the app", "UNAUTHORIZED");
+				}
+			}
+
+			this.logger.error(`Bitrix24 REST 3.0 call failed: ${method}`, error.response?.data || error.message);
+			const bitrixError = error.response?.data?.error;
+			const bitrixCode = typeof bitrixError === "string" ? bitrixError : bitrixError?.code;
+			throw new IntegrationError(
+				`Bitrix24 API call failed: ${bitrixError?.message || error.response?.data?.error_description || error.message}`,
+				typeof bitrixCode === "string" ? bitrixCode : "BITRIX24_API_ERROR",
 				error.response?.status || 500,
 			);
 		}
@@ -141,13 +223,16 @@ export class Bitrix24Service extends BaseAdapter<
 		}
 
 		const line = instance.bitrixLine;
+		const connector = connectorIdForChannel(instance.channelType);
+		const externalChatId = message.chatId || message.phone;
+		const phone = message.phone;
 
 		try {
 			const messagePayload: Bitrix24MessagePayload = {
 				user: {
-					id: message.phone,
-					name: message.senderName || `WhatsApp ${message.phone}`,
-					phone: message.phone,
+					id: externalChatId,
+					name: message.senderName || `${instance.channelType === "telegram" ? "Telegram" : "WhatsApp"} ${phone}`,
+					phone: phone,
 				},
 				message: {
 					id: message.id,
@@ -155,8 +240,8 @@ export class Bitrix24Service extends BaseAdapter<
 					text: message.message,
 				},
 				chat: {
-					id: message.phone,
-					name: message.senderName || `WhatsApp ${message.phone}`,
+					id: externalChatId,
+					name: message.senderName || `${instance.channelType === "telegram" ? "Telegram" : "WhatsApp"} ${phone}`,
 					url: null,
 				},
 			};
@@ -173,7 +258,7 @@ export class Bitrix24Service extends BaseAdapter<
 			}
 
 			await this.callBitrix24Method(instance.user.portalDomain, "imconnector.send.messages", {
-				CONNECTOR: "greenapi_whatsapp",
+				CONNECTOR: connector,
 				LINE: line,
 				MESSAGES: [messagePayload],
 			});
@@ -193,7 +278,7 @@ export class Bitrix24Service extends BaseAdapter<
 		this.logger.info(`State change for instance ${idInstance}: ${webhook.stateInstance}`);
 
 		try {
-			await this.prisma.updateInstanceState(idInstance, webhook.stateInstance);
+			await this.prisma.updateInstanceState(idInstance, this.toPrismaInstanceState(webhook.stateInstance));
 		} catch (error: any) {
 			this.logger.error(`Failed to update instance state: ${error.message}`);
 		}
@@ -216,8 +301,11 @@ export class Bitrix24Service extends BaseAdapter<
 			return await this.handleConnectorLineDelete(body);
 		}
 		if (body.PLACEMENT === "SETTING_CONNECTOR") {
+			if (!body.CONNECTOR) {
+				throw new Error("CONNECTOR is required");
+			}
 			const configRequest: ConnectorConfigurationRequest = {
-				CONNECTOR: body.CONNECTOR || "greenapi_whatsapp",
+				CONNECTOR: body.CONNECTOR,
 			};
 			return await this.handleConnectorConfiguration(configRequest);
 		}
@@ -481,8 +569,11 @@ export class Bitrix24Service extends BaseAdapter<
 
 		switch (body.ACTION) {
 			case "CONFIGURATION":
+				if (!body.CONNECTOR) {
+					throw new Error("CONNECTOR is required");
+				}
 				const configRequest: ConnectorConfigurationRequest = {
-					CONNECTOR: body.CONNECTOR || "greenapi_whatsapp",
+					CONNECTOR: body.CONNECTOR,
 				};
 				return await this.handleConnectorConfiguration(configRequest);
 			case "SAVE":
@@ -508,10 +599,7 @@ export class Bitrix24Service extends BaseAdapter<
 	async handleConnectorConfiguration(body: ConnectorConfigurationRequest): Promise<ConnectorConfigurationResponse> {
 		this.logger.info("Handling connector configuration", body);
 		const connector = body.CONNECTOR;
-
-		if (connector !== "greenapi_whatsapp") {
-			throw new Error("Invalid connector type");
-		}
+		channelTypeForConnector(connector);
 
 		return {
 			success: true,
@@ -547,6 +635,7 @@ export class Bitrix24Service extends BaseAdapter<
 		const instanceId = settings?.instance_id;
 		const apiToken = settings?.api_token;
 		const accessToken = body.auth?.access_token;
+		const connector = String(body.CONNECTOR || "");
 
 		this.logger.info(`Configuring connector for line: ${line}`);
 
@@ -555,6 +644,7 @@ export class Bitrix24Service extends BaseAdapter<
 		if (!instanceId) missingFields.push("instance_id");
 		if (!apiToken) missingFields.push("api_token");
 		if (!accessToken) missingFields.push("access_token");
+		if (!connector) missingFields.push("connector");
 
 		if (missingFields.length > 0) {
 			const errorMessage = `Missing required parameters: ${missingFields.join(", ")}`;
@@ -590,21 +680,22 @@ export class Bitrix24Service extends BaseAdapter<
 				BigInt(instanceId!),
 				apiToken,
 				line,
+				connector,
 			);
 
 			await this.callBitrix24Method(domain, "imconnector.activate", {
-				CONNECTOR: "greenapi_whatsapp",
+				CONNECTOR: connector,
 				LINE: line,
 				ACTIVE: true,
 			}, accessToken);
 
 			await this.ensureOpenLineCrmEnabled(domain, line);
-			await this.updateConnectorLineData(domain, line, accessToken!);
+			await this.updateConnectorLineData(domain, line, accessToken!, connector);
 			this.logger.info(`GREEN-API connector configured successfully for ${domain}`);
 
 			return {
 				success: true,
-				message: "GREEN-API connector configured successfully! You can now send and receive WhatsApp messages in Bitrix24.",
+				message: "GREEN-API connector configured successfully.",
 				data: {
 					instanceId: instance.idInstance.toString(),
 					line: line,
@@ -631,17 +722,20 @@ export class Bitrix24Service extends BaseAdapter<
 		}
 	}
 
-	private async updateConnectorLineData(domain: string, line: number, accessToken: string): Promise<void> {
+	private async updateConnectorLineData(domain: string, line: number, accessToken: string, connector: string): Promise<void> {
 		try {
 			const appUrl = this.configService.get<string>("APP_URL");
+			const channelType = channelTypeForConnector(connector);
 			await this.callBitrix24Method(domain, "imconnector.connector.data.set", {
-				CONNECTOR: "greenapi_whatsapp",
+				CONNECTOR: connector,
 				LINE: line,
 				DATA: {
-					id: `greenapi_whatsapp_line_${line}`,
+					id: `${connector}_line_${line}`,
 					url: `${appUrl}/webhooks/bitrix24`,
-					name: "GREEN-API WhatsApp",
-					description: "WhatsApp integration via GREEN-API",
+					name: channelType === "telegram" ? "GREEN-API Telegram" : "GREEN-API WhatsApp",
+					description: channelType === "telegram"
+						? "Telegram integration via GREEN-API"
+						: "WhatsApp integration via GREEN-API",
 				},
 			}, accessToken);
 
@@ -656,10 +750,18 @@ export class Bitrix24Service extends BaseAdapter<
 		idInstance: number | bigint,
 		apiTokenInstance: string,
 		line: number,
+		connector: string,
 	): Promise<Instance> {
 		this.logger.info(`Creating GREEN-API instance ${idInstance} for portal ${portalDomain}, line ${line}`);
+		const expectedChannel = channelTypeForConnector(connector);
 		const gaClient = this.createGreenApiClient({idInstance, apiTokenInstance});
-		const stateInstance = await gaClient.getStateInstance().then(r => r.stateInstance);
+		const stateInstance = this.toPrismaInstanceState(
+			await gaClient.getStateInstance().then(r => r.stateInstance),
+		);
+		const channelType = await this.detectChannelType(idInstance, apiTokenInstance);
+		if (channelType !== expectedChannel) {
+			throw new Error(`This connector accepts ${expectedChannel} instances only`);
+		}
 
 		const user = await this.prisma.findUser(portalDomain);
 		if (!user) {
@@ -677,17 +779,18 @@ export class Bitrix24Service extends BaseAdapter<
 					webhookUrlToken: generateRandomToken(24),
 					incomingWebhook: "yes",
 					stateWebhook: "yes",
-					incomingCallWebhook: "yes",
+					incomingCallWebhook: channelType === "whatsapp" ? "yes" : "no",
 				};
 
 				const updatedInstance = await this.prisma.updateInstance(idInstance, {
 					apiTokenInstance,
 					settings,
+					channelType,
+					stateInstance,
 				});
 
 				const client = this.createGreenApiClient({
 					idInstance: BigInt(idInstance),
-					stateInstance,
 					apiTokenInstance,
 					settings,
 				});
@@ -729,7 +832,7 @@ export class Bitrix24Service extends BaseAdapter<
 			webhookUrlToken: generateRandomToken(24),
 			incomingWebhook: "yes",
 			stateWebhook: "yes",
-			incomingCallWebhook: "yes",
+			incomingCallWebhook: channelType === "whatsapp" ? "yes" : "no",
 		};
 
 		try {
@@ -739,6 +842,7 @@ export class Bitrix24Service extends BaseAdapter<
 				user: {connect: {id: user.id}},
 				settings,
 				stateInstance,
+				channelType,
 				bitrixLine: line,
 			};
 
@@ -789,14 +893,18 @@ export class Bitrix24Service extends BaseAdapter<
 			}
 
 			const lineNumber = webhook.data?.LINE ? parseInt(webhook.data.LINE) : 0;
-			let targetInstance = instances.find(inst => inst.bitrixLine === lineNumber);
+			const targetInstance = instances.find(inst => inst.bitrixLine === lineNumber);
 
 			if (!targetInstance) {
-				targetInstance = instances[0];
-				this.logger.warn(`No instance found for line ${lineNumber}, using default instance ${targetInstance.idInstance}`);
+				this.logger.error(`No GREEN-API instance found for line ${lineNumber} on ${domain}`);
+				return {success: false, message: `No GREEN-API instance configured for line ${lineNumber}`};
 			}
 
 			try {
+				if (!webhook.data) {
+					throw new Error("Missing webhook data");
+				}
+				webhook.data.CONNECTOR = connectorIdForChannel(targetInstance.channelType);
 				await this.enrichOutboundMessageFiles(domain, webhook);
 				const result = await this.handlePlatformWebhook(webhook, targetInstance.idInstance);
 
@@ -880,11 +988,15 @@ export class Bitrix24Service extends BaseAdapter<
 
 			const dialog = await this.callBitrix24Method(domain, "im.dialog.messages.get", {
 				DIALOG_ID: `chat${chatId}`,
-				LIMIT: 50,
+				LAST_ID: messageId + 1,
+				LIMIT: 1,
 			}) as {messages?: Array<{id?: number | string; params?: {FILE_ID?: Array<number | string>}}>};
 
 			const bitrixMessage = (dialog.messages || []).find((message) => Number(message.id) === messageId);
-			const fileIds = (bitrixMessage?.params?.FILE_ID || [])
+			if (!bitrixMessage) {
+				throw new Error(`Bitrix message ${messageId} was not found in chat ${chatId}`);
+			}
+			const fileIds = (bitrixMessage.params?.FILE_ID || [])
 				.map((id) => Number(id))
 				.filter((id) => id > 0);
 
@@ -895,22 +1007,18 @@ export class Bitrix24Service extends BaseAdapter<
 			const resolvedFiles: Array<{name: string; link: string}> = [];
 			for (const fileId of fileIds) {
 				const download = await this.callBitrix24Method(domain, "im.v2.File.download", {
+					dialogId: `chat${chatId}`,
 					fileId,
 				}) as {downloadUrl?: string};
 
 				if (!download?.downloadUrl) {
-					this.logger.warn(`No downloadUrl for Bitrix file ${fileId}`);
-					continue;
+					throw new Error(`No downloadUrl for Bitrix file ${fileId}`);
 				}
 
 				resolvedFiles.push({
 					name: await this.resolveOutboundFileName(fileId, download.downloadUrl),
 					link: download.downloadUrl,
 				});
-			}
-
-			if (!resolvedFiles.length) {
-				continue;
 			}
 
 			if (!item.message) {
@@ -942,8 +1050,12 @@ export class Bitrix24Service extends BaseAdapter<
 			const externalMessageId = greenApiResult.idMessage;
 			const externalChatId = originalMessage.chat?.id || "unknown";
 
+			const connector = webhook.data?.CONNECTOR;
+			if (!connector) {
+				throw new Error("CONNECTOR is required for delivery confirmation");
+			}
 			await this.callBitrix24Method(domain, "imconnector.send.status.delivery", {
-				CONNECTOR: "greenapi_whatsapp",
+				CONNECTOR: connector,
 				LINE: line,
 				MESSAGES: [{
 					im: originalMessage.im,
@@ -979,9 +1091,9 @@ export class Bitrix24Service extends BaseAdapter<
 	async ensureOpenLineCrmEnabled(domain: string, line: number): Promise<void> {
 		const config = await this.callBitrix24Method(domain, "imopenlines.config.get", {
 			CONFIG_ID: line,
-		}) as {CRM?: string};
+		}) as {CRM?: string; CRM_CREATE?: string};
 
-		if (config?.CRM === "Y") {
+		if (config?.CRM === "Y" && config?.CRM_CREATE === "none") {
 			return;
 		}
 
@@ -998,151 +1110,157 @@ export class Bitrix24Service extends BaseAdapter<
 	}
 
 	/**
-	 * Ensures OL chat is CRM-bound via inbound connector ping (needed for timeline).
+	 * Returns GREEN-API lines and CRM phones for the chat-start widget.
 	 */
-	private async ensureCrmSessionBound(
+	async getCrmChatContext(
 		domain: string,
-		line: number,
-		phone: string,
-		displayName: string,
-		entityTypeId?: number,
-		entityId?: number,
-	): Promise<void> {
-		const entityTypeMap: Record<number, string> = {
-			1: "lead",
-			2: "deal",
-			3: "contact",
-			4: "company",
-		};
-		const crmEntityType = entityTypeId ? entityTypeMap[entityTypeId] : undefined;
-
-		if (crmEntityType && entityId) {
-			const chats = await this.callBitrix24Method(domain, "imopenlines.crm.chat.get", {
-				CRM_ENTITY_TYPE: crmEntityType,
-				CRM_ENTITY: entityId,
-				ACTIVE_ONLY: "N",
-			}) as Array<{CHAT_ID?: string | number | null; CONNECTOR_ID?: string}>;
-
-			const linked = (chats || []).some(
-				(chat) => chat.CONNECTOR_ID === "greenapi_whatsapp" && Number(chat.CHAT_ID) > 0,
-			);
-			if (linked) {
-				return;
-			}
-		}
-
-		await this.callBitrix24Method(domain, "imconnector.send.messages", {
-			CONNECTOR: "greenapi_whatsapp",
-			LINE: line,
-			MESSAGES: [{
-				user: {
-					id: phone,
-					name: displayName,
-					phone: `+${phone}`,
-				},
-				message: {
-					id: `crm-bind-${Date.now()}`,
-					date: Math.floor(Date.now() / 1000),
-					text: "\u200b",
-				},
-				chat: {
-					id: phone,
-					name: displayName,
-				},
-			}],
-		});
-	}
-
-	/**
-	 * Starts/continues Open Line session and delivers WhatsApp via connector (ChatApp-like).
-	 */
-	async sendWhatsAppFromCrm(
-		domain: string,
-		phone: string,
-		message: string,
-		userId: number,
-		contactName?: string,
-		entityTypeId?: number,
-		entityId?: number,
-	): Promise<{chatId: number; sessionId: number}> {
+		entityTypeId: number,
+		entityId: number,
+		accessToken: string,
+	): Promise<{
+		contactName: string;
+		phones: Array<{value: string; label: string; display: string; contactName: string}>;
+		lines: Array<{line: number; name: string; channelType: GreenApiChannelType; connector: string}>;
+	}> {
+		await this.requireBitrixUser(domain, accessToken);
 		const user = await this.prisma.findUser(domain);
 		if (!user) {
 			throw new NotFoundError(`User not found for domain: ${domain}. Please reinstall the Bitrix24 app.`);
 		}
 
-		const instances = await this.prisma.getInstancesByUserId(domain);
-		const instance = instances.find((item) => item.stateInstance === "authorized") || instances[0];
-		if (!instance) {
-			throw new Error("No GREEN-API instance configured. Connect Instance ID in Contact Center first.");
-		}
-		if (!instance.bitrixLine) {
-			throw new Error("GREEN-API instance is not linked to an Open Line. Connect it in Contact Center.");
-		}
-		if (!userId) {
-			throw new Error("Bitrix user id is required to open Open Line chat.");
+		const phones = await this.loadCrmPhones(domain, entityTypeId, entityId, accessToken);
+		const instances = (await this.prisma.getInstancesByUserId(domain))
+			.filter((instance) => instance.bitrixLine);
+		const lines: Array<{line: number; name: string; channelType: GreenApiChannelType; connector: string}> = [];
+		for (const instance of instances) {
+			const line = Number(instance.bitrixLine);
+			const config = await this.callBitrix24Method(domain, "imopenlines.config.get", {
+				CONFIG_ID: line,
+				WITH_QUEUE: "N",
+			}) as {LINE_NAME?: string};
+			lines.push({
+				line,
+				name: config?.LINE_NAME || `Линия ${line}`,
+				channelType: instance.channelType,
+				connector: connectorIdForChannel(instance.channelType),
+			});
 		}
 
+		return {
+			contactName: phones.contactName,
+			phones: phones.items,
+			lines,
+		};
+	}
+
+	/**
+	 * Checks whether the phone is available on the selected GREEN-API line.
+	 */
+	async checkCrmPhoneAvailability(
+		domain: string,
+		line: number,
+		phone: string,
+		accessToken: string,
+	): Promise<{available: boolean; channelType: GreenApiChannelType; chatId: string}> {
+		await this.requireBitrixUser(domain, accessToken);
+		const instance = await this.getInstanceForLine(domain, line);
 		const digits = phone.replace(/\D/g, "");
 		if (!digits) {
 			throw new Error("Invalid phone number");
 		}
 
-		const displayName = (contactName || "").trim() || `WhatsApp ${digits}`;
-		await this.ensureOpenLineCrmEnabled(domain, instance.bitrixLine);
-		await this.ensureCrmSessionBound(
-			domain,
-			instance.bitrixLine,
-			digits,
-			displayName,
-			entityTypeId,
-			entityId,
-		);
-
-		const externalMessageId = `crm-wa-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-		const result = await this.callBitrix24Method(domain, "imconnector.send.messages", {
-			CONNECTOR: "greenapi_whatsapp",
-			LINE: instance.bitrixLine,
-			MESSAGES: [{
-				user: {
-					id: digits,
-					name: displayName,
-					phone: `+${digits}`,
-				},
-				message: {
-					id: externalMessageId,
-					date: Math.floor(Date.now() / 1000),
-					text: message,
-					user_id: userId,
-				},
-				chat: {
-					id: digits,
-					name: displayName,
-				},
-			}],
-		}) as {
-			SUCCESS?: boolean;
-			DATA?: {RESULT?: Array<{session?: {ID?: string | number; CHAT_ID?: string | number}}>};
+		const resolved = await this.resolveExternalChat(instance, digits);
+		return {
+			available: resolved.available,
+			channelType: instance.channelType,
+			chatId: resolved.chatId,
 		};
+	}
 
-		const row = result?.DATA?.RESULT?.[0];
-		const session = row?.session || {};
-		const chatId = Number(session.CHAT_ID || 0);
-		const sessionId = Number(session.ID || 0);
+	/**
+	 * Opens or creates an Open Line chat and binds it to the current CRM entity.
+	 */
+	async openCrmChat(
+		domain: string,
+		line: number,
+		phone: string,
+		contactName: string,
+		entityTypeId: number,
+		entityId: number,
+		accessToken: string,
+	): Promise<{chatId: number; sessionId: number}> {
+		if (!entityTypeId || !entityId) {
+			throw new Error("entityTypeId and entityId are required");
+		}
+		if (!accessToken) {
+			throw new Error("Bitrix access token is required to open Open Line chat.");
+		}
+		await this.requireBitrixUser(domain, accessToken);
 
-		this.logger.info(`CRM WhatsApp routed via Open Line connector`, {
+		const instance = await this.getInstanceForLine(domain, line);
+		const digits = phone.replace(/\D/g, "");
+		if (!digits) {
+			throw new Error("Invalid phone number");
+		}
+
+		const resolved = await this.resolveExternalChat(instance, digits);
+		if (!resolved.available || !resolved.chatId) {
+			throw new Error("Phone is not available on this line");
+		}
+
+		const connector = connectorIdForChannel(instance.channelType);
+		const displayName = contactName.trim() || digits;
+
+		await this.ensureOpenLineCrmEnabled(domain, line);
+
+		let chatId = await this.findExistingOpenLineChat(
 			domain,
-			phone: digits,
-			line: instance.bitrixLine,
-			chatId,
-			sessionId,
+			connector,
+			line,
+			resolved.chatId,
+			digits,
 			entityTypeId,
 			entityId,
-			idInstance: instance.idInstance.toString(),
-		});
+			accessToken,
+		);
+		if (!chatId) {
+			chatId = await this.createOpenLineChat(domain, connector, line, resolved.chatId, displayName, digits);
+		}
 
 		if (!chatId) {
 			throw new Error("Open Line chat was not created");
 		}
+
+		try {
+			await this.callBitrix24Method(domain, "imopenlines.session.start", {
+				CHAT_ID: chatId,
+			}, accessToken);
+		} catch (error: any) {
+			if (error instanceof IntegrationError && (error.code === "UNAUTHORIZED" || error.code === "ACCESS_DENIED")) {
+				throw new Error("You do not have permission to open this Open Line chat.");
+			}
+			throw error;
+		}
+
+		const dialog = await this.callBitrix24Method(domain, "imopenlines.dialog.get", {
+			CHAT_ID: chatId,
+		}, accessToken) as {id?: number; entity_data_1?: string};
+		const sessionId = this.sessionIdFromDialog(dialog);
+		if (!sessionId) {
+			throw new Error("Open Line session id is required to bind chat to CRM");
+		}
+
+		await this.bindChatToCrmEntity(domain, chatId, digits, entityTypeId, entityId, accessToken);
+
+		this.logger.info(`CRM chat opened`, {
+			domain,
+			line,
+			chatId,
+			sessionId,
+			entityTypeId,
+			entityId,
+			connector,
+		});
 
 		return {chatId, sessionId};
 	}
@@ -1232,5 +1350,574 @@ export class Bitrix24Service extends BaseAdapter<
 			throw new Error("Invalid phone number");
 		}
 		return `${digits}@c.us`;
+	}
+
+	/**
+	 * Maps GREEN-API state string to Prisma enum.
+	 */
+	private toPrismaInstanceState(state: string): InstanceState {
+		const allowed: InstanceState[] = [
+			"notAuthorized",
+			"authorized",
+			"yellowCard",
+			"blocked",
+			"starting",
+			"pendingPassword",
+			"suspended",
+		];
+		if (!allowed.includes(state as InstanceState)) {
+			throw new Error(`Unsupported GREEN-API instance state: ${state}`);
+		}
+		return state as InstanceState;
+	}
+
+	/**
+	 * Detects WhatsApp or Telegram from GREEN-API getSettings.
+	 */
+	private async detectChannelType(idInstance: number | bigint, apiTokenInstance: string): Promise<ChannelType> {
+		const settings = await this.callGreenApi(idInstance, apiTokenInstance, "getSettings", "get") as {typeInstance?: string};
+		return settings?.typeInstance === "telegram" ? "telegram" : "whatsapp";
+	}
+
+	/**
+	 * Calls GREEN-API HTTP endpoint used by both WhatsApp and Telegram instances.
+	 */
+	private async callGreenApi(
+		idInstance: number | bigint,
+		apiTokenInstance: string,
+		method: string,
+		httpMethod: "get" | "post",
+		body?: Record<string, unknown>,
+	): Promise<any> {
+		const url = `https://api.green-api.com/waInstance${idInstance}/${method}/${apiTokenInstance}`;
+		const response = httpMethod === "get"
+			? await axios.get(url)
+			: await axios.post(url, body || {});
+		return response.data;
+	}
+
+	/**
+	 * Loads the GREEN-API instance bound to a Bitrix line.
+	 */
+	private async getInstanceForLine(domain: string, line: number): Promise<Instance> {
+		const user = await this.prisma.findUser(domain);
+		if (!user) {
+			throw new NotFoundError(`User not found for domain: ${domain}. Please reinstall the Bitrix24 app.`);
+		}
+		const instances = await this.prisma.getInstancesByUserId(domain);
+		const instance = instances.find((item) => item.bitrixLine === line);
+		if (!instance) {
+			throw new Error(`No GREEN-API instance configured for line ${line}`);
+		}
+		return instance;
+	}
+
+	/**
+	 * Resolves messenger availability and external chat id for a phone.
+	 */
+	private async resolveExternalChat(
+		instance: Instance,
+		digits: string,
+	): Promise<{available: boolean; chatId: string}> {
+		const cacheKey = `${instance.idInstance}:${digits}`;
+		const cached = this.availabilityCache.get(cacheKey);
+		if (cached && cached.expiresAt > Date.now()) {
+			return {available: cached.available, chatId: cached.chatId};
+		}
+
+		let available = false;
+		let chatId = "";
+		if (instance.channelType === "telegram") {
+			const result = await this.callGreenApi(
+				instance.idInstance,
+				instance.apiTokenInstance,
+				"checkAccount",
+				"post",
+				{phoneNumber: Number(digits)},
+			) as {exist?: boolean; chatId?: string; status?: boolean; reason?: string};
+			if (result?.status === false) {
+				throw new Error(result.reason || "Telegram account check failed");
+			}
+			available = result?.exist === true && !!result.chatId;
+			chatId = available ? String(result.chatId) : "";
+		} else {
+			const client = this.createGreenApiClient({
+				idInstance: instance.idInstance,
+				apiTokenInstance: instance.apiTokenInstance,
+			});
+			const result = await client.checkWhatsapp({phoneNumber: Number(digits)});
+			available = result.existsWhatsapp === true;
+			chatId = available ? digits : "";
+		}
+
+		this.availabilityCache.set(cacheKey, {
+			available,
+			chatId,
+			expiresAt: Date.now() + 60 * 60 * 1000,
+		});
+		return {available, chatId};
+	}
+
+	/**
+	 * Loads CRM phones for lead, deal, contact or company.
+	 */
+	private async loadCrmPhones(
+		domain: string,
+		entityTypeId: number,
+		entityId: number,
+		accessToken: string,
+	): Promise<{contactName: string; items: Array<{value: string; label: string; display: string; contactName: string}>}> {
+		const items: Array<{value: string; label: string; display: string; contactName: string}> = [];
+		const pushPhones = (list: unknown, ownerName: string) => {
+			if (!Array.isArray(list)) {
+				return;
+			}
+			for (const item of list) {
+				const raw = String((item as {value?: string})?.value || "");
+				const digits = raw.replace(/\D/g, "");
+				if (!digits) {
+					continue;
+				}
+				items.push({
+					value: digits,
+					label: ownerName ? `${ownerName} — ${raw}` : raw,
+					display: raw,
+					contactName: ownerName,
+				});
+			}
+		};
+
+		if (entityTypeId === 3) {
+			const contact = await this.getCrmItem(domain, "crm.contact.get", entityId, ["id", "name", "lastName", "phone"], accessToken) as {
+				name?: string;
+				lastName?: string;
+				phone?: unknown;
+			};
+			const contactName = [contact.name, contact.lastName].filter(Boolean).join(" ");
+			pushPhones(contact.phone, contactName);
+			return {
+				contactName,
+				items: this.uniquePhones(items),
+			};
+		}
+		if (entityTypeId === 1) {
+			const lead = await this.getCrmItem(domain, "crm.lead.get", entityId, ["id", "name", "lastName", "title", "phone"], accessToken) as {
+				name?: string;
+				lastName?: string;
+				title?: string;
+				phone?: unknown;
+			};
+			const contactName = [lead.name, lead.lastName].filter(Boolean).join(" ") || lead.title || "";
+			pushPhones(lead.phone, contactName);
+			return {
+				contactName,
+				items: this.uniquePhones(items),
+			};
+		}
+		if (entityTypeId === 4) {
+			const company = await this.getCrmItem(domain, "crm.company.get", entityId, ["id", "title", "phone"], accessToken) as {
+				title?: string;
+				phone?: unknown;
+			};
+			const contactName = company.title || "";
+			pushPhones(company.phone, contactName);
+			return {
+				contactName,
+				items: this.uniquePhones(items),
+			};
+		}
+		if (entityTypeId === 2) {
+			const deal = await this.getCrmItem(domain, "crm.deal.get", entityId, ["id", "title", "contactsId"], accessToken) as {
+				title?: string;
+				contactsId?: number[];
+			};
+			const contactIds = Array.isArray(deal.contactsId) ? deal.contactsId.filter(Boolean) : [];
+			let contactName = "";
+			for (const contactId of contactIds) {
+				const contact = await this.getCrmItem(domain, "crm.contact.get", contactId, ["id", "name", "lastName", "phone"], accessToken) as {
+					name?: string;
+					lastName?: string;
+					phone?: unknown;
+				};
+				const name = [contact.name, contact.lastName].filter(Boolean).join(" ") || `#${contactId}`;
+				if (!contactName) {
+					contactName = name;
+				}
+				pushPhones(contact.phone, name);
+			}
+			return {
+				contactName: deal.title || contactName,
+				items: this.uniquePhones(items),
+			};
+		}
+
+		throw new Error(`Unsupported CRM entity type: ${entityTypeId}`);
+	}
+
+	/**
+	 * Deduplicates phones by digits.
+	 */
+	private uniquePhones(
+		items: Array<{value: string; label: string; display: string; contactName: string}>,
+	): Array<{value: string; label: string; display: string; contactName: string}> {
+		const seen = new Set<string>();
+		return items.filter((item) => {
+			if (seen.has(item.value)) {
+				return false;
+			}
+			seen.add(item.value);
+			return true;
+		});
+	}
+
+	/**
+	 * Extracts Open Line session id from dialog payload.
+	 */
+	private sessionIdFromDialog(dialog: {entity_data_1?: string}): number {
+		const parts = String(dialog?.entity_data_1 || "").split("|");
+		return Number(parts[5] || 0);
+	}
+
+	/**
+	 * Validates the operator access token and returns the Bitrix user id.
+	 */
+	private async requireBitrixUser(domain: string, accessToken: string): Promise<number> {
+		if (!accessToken) {
+			throw new Error("Bitrix access token is required");
+		}
+		const profile = await this.callBitrix24Method(domain, "profile", {}, accessToken) as {ID?: string | number} | unknown[];
+		if (Array.isArray(profile)) {
+			throw new Error("Bitrix access token is invalid");
+		}
+		const userId = Number(profile?.ID || 0);
+		if (!userId) {
+			throw new Error("Bitrix access token is invalid");
+		}
+		return userId;
+	}
+
+	/**
+	 * Loads a CRM item via REST 3.0.
+	 */
+	private async getCrmItem(
+		domain: string,
+		method: string,
+		id: number,
+		select: string[],
+		accessToken: string,
+	): Promise<Record<string, unknown>> {
+		const result = await this.callBitrix24RestV3(domain, method, {id, select}, accessToken) as {item?: Record<string, unknown>};
+		if (!result?.item) {
+			throw new Error(`CRM item ${id} was not found`);
+		}
+		return result.item;
+	}
+
+	/**
+	 * Lists CRM item ids of one type.
+	 */
+	private async listCrmItemIds(
+		domain: string,
+		method: string,
+		filter: Array<[string, string, string | number]>,
+		accessToken: string,
+	): Promise<number[]> {
+		const ids: number[] = [];
+		let offset = 0;
+		const limit = 50;
+		while (true) {
+			const result = await this.callBitrix24RestV3(domain, method, {
+				filter,
+				select: ["id"],
+				pagination: {limit, offset},
+			}, accessToken) as {items?: Array<{id?: number}>};
+			const page = result?.items || [];
+			for (const item of page) {
+				const id = Number(item.id || 0);
+				if (id) {
+					ids.push(id);
+				}
+			}
+			if (page.length < limit) {
+				break;
+			}
+			offset += limit;
+		}
+		return ids;
+	}
+
+	/**
+	 * Collects CRM cards that can already hold the Open Line chat for this phone.
+	 */
+	private async collectCrmChatOwners(
+		domain: string,
+		digits: string,
+		entityTypeId: number,
+		entityId: number,
+		accessToken: string,
+	): Promise<Array<{entityTypeId: number; entityId: number}>> {
+		const owners: Array<{entityTypeId: number; entityId: number}> = [];
+		const seen = new Set<string>();
+		const addOwner = (ownerTypeId: number, ownerId: number) => {
+			if (!ownerTypeId || !ownerId) {
+				return;
+			}
+			const key = `${ownerTypeId}:${ownerId}`;
+			if (seen.has(key)) {
+				return;
+			}
+			seen.add(key);
+			owners.push({entityTypeId: ownerTypeId, entityId: ownerId});
+		};
+
+		addOwner(entityTypeId, entityId);
+		if (entityTypeId === 2) {
+			const deal = await this.getCrmItem(domain, "crm.deal.get", entityId, ["contactsId"], accessToken) as {contactsId?: number[]};
+			for (const contactId of deal.contactsId || []) {
+				addOwner(3, Number(contactId));
+			}
+		}
+
+		const found = await this.findCrmIdsByPhone(domain, digits, accessToken);
+		for (const contactId of found.contacts) {
+			addOwner(3, contactId);
+			const dealIds = await this.listCrmItemIds(domain, "crm.deal.list", [["contactsId", "=", contactId]], accessToken);
+			for (const dealId of dealIds) {
+				addOwner(2, dealId);
+			}
+		}
+		for (const companyId of found.companies) {
+			addOwner(4, companyId);
+		}
+		if (entityTypeId === 1) {
+			for (const leadId of found.leads) {
+				addOwner(1, leadId);
+			}
+		}
+
+		return owners;
+	}
+
+	/**
+	 * Finds CRM leads, contacts and companies that contain the phone.
+	 */
+	private async findCrmIdsByPhone(
+		domain: string,
+		digits: string,
+		accessToken: string,
+	): Promise<{leads: number[]; contacts: number[]; companies: number[]}> {
+		const result = await this.callBitrix24Method(domain, "crm.duplicate.findbycomm", {
+			type: "PHONE",
+			values: [digits],
+		}, accessToken) as [] | {LEAD?: Array<number | string>; CONTACT?: Array<number | string>; COMPANY?: Array<number | string>};
+
+		if (Array.isArray(result)) {
+			return {leads: [], contacts: [], companies: []};
+		}
+
+		const toIds = (values?: Array<number | string>) => (values || [])
+			.map((value) => Number(value))
+			.filter((value) => value > 0);
+
+		return {
+			leads: toIds(result.LEAD),
+			contacts: toIds(result.CONTACT),
+			companies: toIds(result.COMPANY),
+		};
+	}
+
+	/**
+	 * Checks whether an Open Line USER_CODE belongs to this connector chat.
+	 */
+	private matchesOpenLineChat(userCode: string, connector: string, line: number, externalChatId: string): boolean {
+		const parts = String(userCode || "").split("|");
+		const chatPart = parts[2] || "";
+		return parts[0] === connector
+			&& parts[1] === String(line)
+			&& (chatPart === externalChatId || chatPart.startsWith(`${externalChatId}-`));
+	}
+
+	/**
+	 * Finds an existing Open Line chat for the connector phone on related CRM cards.
+	 */
+	private async findExistingOpenLineChat(
+		domain: string,
+		connector: string,
+		line: number,
+		externalChatId: string,
+		digits: string,
+		entityTypeId: number,
+		entityId: number,
+		accessToken: string,
+	): Promise<number> {
+		const owners = await this.collectCrmChatOwners(domain, digits, entityTypeId, entityId, accessToken);
+		const matches: Array<{chatId: number; entityTypeId: number; entityId: number}> = [];
+
+		for (const owner of owners) {
+			const chats = await this.listCrmOpenLineChats(domain, owner.entityTypeId, owner.entityId, accessToken);
+			for (const chat of chats) {
+				if (!chat.chatId) {
+					continue;
+				}
+				const dialog = await this.callBitrix24Method(domain, "imopenlines.dialog.get", {
+					CHAT_ID: chat.chatId,
+				}) as {id?: number; entity_id?: string};
+				if (!this.matchesOpenLineChat(String(dialog?.entity_id || ""), connector, line, externalChatId)) {
+					continue;
+				}
+				matches.push({
+					chatId: chat.chatId,
+					entityTypeId: owner.entityTypeId,
+					entityId: owner.entityId,
+				});
+			}
+		}
+
+		const currentMatches = matches.filter((match) => match.entityTypeId === entityTypeId && match.entityId === entityId);
+		const pool = currentMatches.length ? currentMatches : matches;
+		return pool.reduce((best, match) => match.chatId > best ? match.chatId : best, 0);
+	}
+
+	/**
+	 * Creates an Open Line chat and removes the temporary connector message.
+	 */
+	private async createOpenLineChat(
+		domain: string,
+		connector: string,
+		line: number,
+		externalChatId: string,
+		displayName: string,
+		digits: string,
+	): Promise<number> {
+		const messageId = `crm-open-${Date.now()}`;
+		const payload = {
+			user: {
+				id: externalChatId,
+				name: displayName,
+				phone: `+${digits}`,
+			},
+			message: {
+				id: messageId,
+				date: Math.floor(Date.now() / 1000),
+				text: messageId,
+			},
+			chat: {
+				id: externalChatId,
+				name: displayName,
+			},
+		};
+		const created = await this.callBitrix24Method(domain, "imconnector.send.messages", {
+			CONNECTOR: connector,
+			LINE: line,
+			MESSAGES: [payload],
+		}) as {
+			DATA?: {RESULT?: Array<{session?: {CHAT_ID?: string | number}}>};
+		};
+		const chatId = Number(created?.DATA?.RESULT?.[0]?.session?.CHAT_ID || 0);
+		if (!chatId) {
+			throw new Error("Open Line chat was not created");
+		}
+
+		const deleted = await this.callBitrix24Method(domain, "imconnector.delete.messages", {
+			CONNECTOR: connector,
+			LINE: line,
+			MESSAGES: [{
+				user: {id: externalChatId},
+				message: {id: messageId},
+				chat: {id: externalChatId},
+			}],
+		}) as {SUCCESS?: boolean; DATA?: {RESULT?: Array<{SUCCESS?: boolean}>}};
+		const deleteOk = deleted?.SUCCESS === true
+			&& (deleted.DATA?.RESULT || []).every((item) => item.SUCCESS !== false);
+		if (!deleteOk) {
+			throw new Error("Temporary Open Line message was not deleted");
+		}
+
+		return chatId;
+	}
+
+	/**
+	 * Lists Open Line chats bound to one CRM entity.
+	 */
+	private async listCrmOpenLineChats(
+		domain: string,
+		entityTypeId: number,
+		entityId: number,
+		accessToken: string,
+	): Promise<Array<{id: number; chatId: number; sessionId: number | null}>> {
+		const method = `crm.${crmEntityTypeFromId(entityTypeId)}.activity.openline.list`;
+		const items: Array<{id: number; chatId: number; sessionId: number | null}> = [];
+		let offset = 0;
+		const limit = 50;
+		while (true) {
+			const result = await this.callBitrix24RestV3(domain, method, {
+				filter: [["ownerId", "=", entityId]],
+				select: ["id", "chatId", "sessionId"],
+				pagination: {limit, offset},
+			}, accessToken) as {items?: Array<{id?: number; chatId?: number | null; sessionId?: number | null}>};
+			const page = result?.items || [];
+			for (const item of page) {
+				const chatId = item.chatId == null ? null : Number(item.chatId);
+				if (!chatId) {
+					continue;
+				}
+				items.push({
+					id: Number(item.id || 0),
+					chatId,
+					sessionId: item.sessionId == null ? null : Number(item.sessionId),
+				});
+			}
+			if (page.length < limit) {
+				break;
+			}
+			offset += limit;
+		}
+		return items;
+	}
+
+	/**
+	 * Binds Open Line chat to the current CRM card.
+	 */
+	private async bindChatToCrmEntity(
+		domain: string,
+		chatId: number,
+		digits: string,
+		entityTypeId: number,
+		entityId: number,
+		accessToken: string,
+	): Promise<void> {
+		const currentChats = await this.listCrmOpenLineChats(domain, entityTypeId, entityId, accessToken);
+		if (currentChats.some((chat) => chat.chatId === chatId)) {
+			return;
+		}
+
+		const owners = await this.collectCrmChatOwners(domain, digits, entityTypeId, entityId, accessToken);
+		let activityId = 0;
+		for (const owner of owners) {
+			const chats = owner.entityTypeId === entityTypeId && owner.entityId === entityId
+				? currentChats
+				: await this.listCrmOpenLineChats(domain, owner.entityTypeId, owner.entityId, accessToken);
+			const matched = chats.find((chat) => chat.chatId === chatId && chat.id);
+			if (matched) {
+				activityId = matched.id;
+				break;
+			}
+		}
+		if (!activityId) {
+			throw new Error("Open Line CRM activity was not created");
+		}
+
+		await this.callBitrix24RestV3(domain, "crm.activity.binding.bind", {
+			activityId,
+			parent: {
+				entityTypeId,
+				entityId,
+			},
+		}, accessToken);
+
+		const verified = await this.listCrmOpenLineChats(domain, entityTypeId, entityId, accessToken);
+		if (!verified.some((chat) => chat.chatId === chatId)) {
+			throw new Error("Open Line chat is not bound to current CRM entity");
+		}
 	}
 }

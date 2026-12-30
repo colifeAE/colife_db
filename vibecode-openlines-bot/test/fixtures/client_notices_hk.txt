@@ -89,9 +89,9 @@ When would you like to check in?
 
 ## ask_type
 ### ru
-Какой тип жилья рассматриваете: студия, 1–3 спальни или Single/Ensuite?
+Какой тип жилья рассматриваете: студия, 1–3 спальни или комната? Single — комната с общей ванной, Ensuite — комната со своей ванной.
 ### en
-What type are you looking for: studio, 1–3 bedroom, or Single/Ensuite?
+What type are you looking for: studio, 1–3 bedroom, or a room? Single is a room with a shared bathroom; Ensuite is a room with a private bathroom.
 
 ## ask_budget
 ### ru

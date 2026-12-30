@@ -4,7 +4,7 @@ import { warmBotHandbooks } from './handbook.js';
 import { refreshCatalogKb } from './refresh.js';
 import { DialogStore } from './state.js';
 import { buildSystemInstruction, loadToolSchemas, loadTemplate, loadTurnSkillInstructions, requireSkillName } from './templates.js';
-import { marketingMoveInWindow, resolveActiveMarketingScenario } from './marketing.js';
+import { clientNamedOwnMoveIn, marketingMoveInWindow, resolveActiveMarketingScenario } from './marketing.js';
 import {
   assertHandoffAllowed,
   buildUnitQuote,
@@ -101,6 +101,7 @@ import {
   convertPriceVariants,
   getPriceToCheck,
   catalogAvailableFromLabel,
+  upcomingClientMoveInDate,
 } from './searchApartment.js';
 import {
   applyCatalogUnitToState,
@@ -108,6 +109,7 @@ import {
   findCatalogByListedPrice,
   keepBudgetAgainstShownListingPrice,
   shownCatalogApartments,
+  shownCatalogFactsLine,
   shownCatalogAmountInText,
   shownCatalogQuestionBlocksSearch,
   shownCatalogSavedBudgetInText,
@@ -118,6 +120,7 @@ import {
 import { canReplaceCategory } from './categories.js';
 import { notifyNewLiveChatIfNeeded } from './newChatNotify.js';
 import { applyClientQualifyExtract, extractClientQualify } from './qualifyExtract.js';
+import { clientAskedAsapMoveIn, resolveSlashMoveInDate } from './moveInExtract.js';
 import { askedQualifyFieldsForText } from './askedQualifyFields.js';
 import { getAiModel, getBotSetting, getBotSettingJson, setBotSetting } from './settings.js';
 import { createMessageDebouncer, mergeDebouncedTexts } from './messageDebounce.js';
@@ -156,6 +159,8 @@ function summarizeToolResult(result, lang = null) {
   if (result.activeScenario != null) out.activeScenario = result.activeScenario;
   if (result.skipped) out.skipped = true;
   if (result.min_price != null) out.min_price = result.min_price;
+  if (result.room_min_price != null) out.room_min_price = result.room_min_price;
+  if (result.apartment_min_price != null) out.apartment_min_price = result.apartment_min_price;
   if (result.agentInstruction) out.agentInstruction = String(result.agentInstruction);
   if (Array.isArray(result.apartments)) {
     out.count = result.apartments.length;
@@ -211,6 +216,7 @@ async function forceCatalogSearchIfNeeded(attemptMessages, runtime, state, step)
   if (runtime.forcedSearch || runtime.searchedThisTurn) return false;
   if (step >= 8) return false;
   if (state.handedOff || runtime.pendingHandoff) return false;
+  if (clientIntentFlag(state, 'wantsOperator') || clientIntentFlag(state, 'wantsEnd')) return false;
   if (!runtimeHasScopeTool(runtime, 'search_apartments')) return false;
   if (shownCatalogQuestionBlocksSearch(state)) return false;
   const areaFlexible = clientIntentFlag(state, 'areaFlexible') || Boolean(state.extras?.areaFlexible);
@@ -337,6 +343,7 @@ async function forceCatalogSearchIfNeeded(attemptMessages, runtime, state, step)
  */
 async function forceEmptySearchLadderIfNeeded(attemptMessages, runtime, state, step) {
   if (state.handedOff || runtime.pendingHandoff) return false;
+  if (clientIntentFlag(state, 'wantsOperator') || clientIntentFlag(state, 'wantsEnd')) return false;
   if (!runtimeHasScopeTool(runtime, 'search_apartments')) return false;
   if (step >= 13) return false;
   if (!state.extras?.lastSearchNotFound) return false;
@@ -2629,6 +2636,16 @@ export function createBotWorker(config) {
         applyClientQualifyExtract(state, extracted);
         if (extracted.moveInDate) {
           applyClientMoveInDate(state, extracted.moveInDate, extracted.moveInWindowEnd ?? null);
+          if (clientNamedOwnMoveIn(dateText) || clientAskedAsapMoveIn(dateText)) {
+            state.extras.marketingMoveIn = false;
+          }
+        } else if (resolveSlashMoveInDate(dateText)?.ambiguous) {
+          state.routingMoveInDate = null;
+          state.savedMoveInDate = null;
+          delete state.extras.days_to_checkin;
+          delete state.extras.moveInWindowEnd;
+          state.planningToMove = null;
+          state.extras.marketingMoveIn = false;
         }
         listingAmount = extracted.listingPrice;
         if (listingAmount != null && Number(state.budget) > 0 && Number(listingAmount) === Number(state.budget)) {
@@ -2658,12 +2675,19 @@ export function createBotWorker(config) {
           error: err instanceof Error ? err.message : String(err),
         });
       }
+      const savedUpcomingMoveIn = upcomingClientMoveInDate(
+        state.routingMoveInDate || state.savedMoveInDate,
+      );
+      const reuseSavedMarketingMoveIn = Boolean(state.extras?.marketingMoveIn) && !savedUpcomingMoveIn;
       const marketingMoveIn = marketingMoveInWindow(
         await resolveActiveMarketingScenario(state, dateText, templateOpts),
         dateText,
+        new Date(),
+        reuseSavedMarketingMoveIn,
       );
-      if (marketingMoveIn) {
+      if (marketingMoveIn && !resolveSlashMoveInDate(dateText)?.ambiguous) {
         applyClientMoveInDate(state, marketingMoveIn.moveInDate, marketingMoveIn.moveInWindowEnd);
+        state.extras.marketingMoveIn = true;
       }
     }
     state.extras.lastClientText = dateText;
@@ -3165,11 +3189,8 @@ export function createBotWorker(config) {
         await offerQualifyFlexPack(state, dialogId, chatId, text, lang, started);
         return;
       } else if (state.extras?.qualifyFlexOffered) {
-        const notify = await clientNotice('handoff', lang);
-        await markEarlyClientTurn(state, started, notify, 'qualify_flex_unanswered');
-        await persistClientTurn(state, dialogId, chatId, text, notify, 'qualify_flex_unanswered', started);
-        await runTerminal(dialogId, chatId, state, 'A', 'qualify_flex_unanswered', notify);
-        return;
+        state.extras.qualifyFlexOffered = false;
+        state.extras.qualifyFlexOffer = false;
       } else {
         await offerQualifyFlexPack(state, dialogId, chatId, text, lang, started);
         return;
@@ -3323,6 +3344,16 @@ export function createBotWorker(config) {
         'Budget+period are known but apartment type is missing. Ask type once (ask_type / private vs room / studio/1br/…); do not call search_apartments until type is set.',
       );
     }
+    if (
+      Number(state.period) > 0
+      && (state.routingMoveInDate || state.savedMoveInDate)
+    ) {
+      instructionParts.push(
+        'If the client asks how much rooms or apartments cost, call get_min_price and quote the returned room and apartment floors. Budget is not required for that quote. Do not list unit links before budget is known. Do not invent prices.',
+      );
+    }
+    const shownFacts = shownCatalogFactsLine(state);
+    if (shownFacts) instructionParts.push(shownFacts);
     const knownBits = [];
     if (Number(state.budget) > 0) knownBits.push(`budget=${state.budget}`);
     if (Number(state.period) > 0) knownBits.push(`period=${state.period}`);
@@ -3376,7 +3407,7 @@ export function createBotWorker(config) {
             : 'English'
       } only.`,
       'Routing is applied in code into Dialog state (activeScenario/category). Follow the active scenario template; do not re-route against state.',
-      'When quoting a catalog unit, use availableFrom and priceForPeriod/matchedPeriodLabel from catalog facts or tool result. If period is known — quote that band only; otherwise list every priceVariants band. Never invent prices or pick the cheapest by default.',
+      'When quoting a catalog unit, use availableFrom and priceForPeriod/matchedPeriodLabel from catalog facts or tool result. If period is known — quote that band only; otherwise list every priceVariants band. Never invent prices or pick the cheapest by default. Name each unit by its catalog type. Listing copy that says private room means a private bedroom in a shared flat.',
       'Sharing/room/Single/Ensuite: same flow as private_apartment but search_apartments only types [10,11]. Whole apartment/studio/1–3br → private_apartment/main pool [0–3].',
       'Do not re-introduce if Dialog history already has a Bot line. Never re-ask fields already set in Dialog state.',
       'Client text only via make_answer (or short plain final). No chain-of-thought.',

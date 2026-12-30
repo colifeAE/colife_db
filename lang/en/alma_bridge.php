@@ -113,6 +113,7 @@ return [
         'contract_sync_ok' => 'Contract sync succeeded',
         'contract_recreated_archive' => 'Contract recreated after archive release',
         'contract_recreated_usage' => 'Contract recreated after archive usage error',
+        'contract_recreated_client' => 'Contract recreated after contact change',
         'contract_create_conflict_update' => 'Contract create conflict, updating existing',
         'contract_sync_failed' => 'Webhook: tenant contract sync failed',
         'contract_comment_failed' => 'Failed to add Bitrix success comment on contract',

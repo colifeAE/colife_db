@@ -135,7 +135,9 @@ export function marketingKeywordHit(text, keywords) {
 export function clientNamedOwnMoveIn(text) {
   const raw = String(text || '');
   if (!raw.trim()) return false;
-  if (resolveSlashMoveInDate(raw)) return true;
+  const slash = resolveSlashMoveInDate(raw);
+  if (slash?.date) return true;
+  if (slash?.ambiguous) return false;
   if (resolveMonthPartMoveInWindow(raw)) return true;
   if (resolveNamedWeekMoveInWindow(raw)) return true;
   if (resolveEndOfMonthMoveInDate(raw)) return true;
@@ -218,11 +220,12 @@ export async function resolveActiveMarketingScenario(state, text, opts = {}, now
  * @param {MarketingScenario|null} scenario
  * @param {string} text
  * @param {Date} [now]
+ * @param {boolean} [reuseSaved]
  * @returns {{ moveInDate: string, moveInWindowEnd: string|null }|null}
  */
-export function marketingMoveInWindow(scenario, text, now = new Date()) {
+export function marketingMoveInWindow(scenario, text, now = new Date(), reuseSaved = false) {
   if (!scenario?.moveInStart || !scenario?.moveInEnd) return null;
-  if (!marketingKeywordHit(text, scenario.keywords)) return null;
+  if (!reuseSaved && !marketingKeywordHit(text, scenario.keywords)) return null;
   if (clientNamedOwnMoveIn(text)) return null;
   const todayIso = marketingTodayIso(now);
   if (!marketingScenarioActiveOn(scenario, todayIso)) return null;

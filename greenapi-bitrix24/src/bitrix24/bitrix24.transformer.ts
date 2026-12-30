@@ -31,14 +31,31 @@ export class Bitrix24Transformer implements MessageTransformer<Bitrix24WebhookDt
 		if (webhook.typeWebhook === "incomingMessageReceived") {
 			const msgData = webhook.messageData;
 			const chatId = webhook.senderData.chatId;
-			const isFromGroup = chatId.endsWith("@g.us");
-			const senderPhone = webhook.senderData.sender.replace("@c.us", "");
-			const senderName = webhook.senderData.senderName || webhook.senderData.senderContactName || `WhatsApp ${senderPhone}`;
+			const isTelegram = webhook.instanceData?.typeInstance === "telegram";
+			const senderData = webhook.senderData as typeof webhook.senderData & {
+				chatType?: string;
+				senderPhoneNumber?: number | string;
+			};
+			const isFromGroup = isTelegram
+				? ["group", "supergroup", "channel"].includes(String(senderData.chatType || "")) || chatId.startsWith("-")
+				: chatId.endsWith("@g.us");
+			const senderPhone = isTelegram
+				? String(senderData.senderPhoneNumber || "").replace(/\D/g, "")
+				: webhook.senderData.sender.replace("@c.us", "");
+			const senderName = webhook.senderData.senderName
+				|| webhook.senderData.senderContactName
+				|| (isTelegram ? `Telegram ${chatId}` : `WhatsApp ${senderPhone}`);
 
 			let conversationId: string;
 			let conversationName: string;
 
-			if (isFromGroup) {
+			if (isTelegram) {
+				conversationId = chatId;
+				conversationName = isFromGroup
+					? `${webhook.senderData.chatName} (Group)` || `Telegram Group ${chatId}`
+					: senderName;
+				this.logger.info(`Processing Telegram message from: ${conversationName} (${chatId})`);
+			} else if (isFromGroup) {
 				conversationId = chatId.replace("@g.us", "");
 				conversationName = `${webhook.senderData.chatName} (Group)` || `WhatsApp Group ${conversationId} (Group)`;
 				this.logger.info(`Processing group message from group: ${conversationName} (${chatId}), sender: ${senderName} (+${senderPhone})`);
@@ -307,7 +324,8 @@ export class Bitrix24Transformer implements MessageTransformer<Bitrix24WebhookDt
 				message: formattedMessage,
 				direction: "inbound",
 				attachments: attachments.length > 0 ? attachments : undefined,
-				phone: conversationId,
+				phone: isTelegram ? (senderPhone || conversationId) : conversationId,
+				chatId: conversationId,
 				portalDomain: "",
 				senderName: conversationName,
 			};
@@ -344,6 +362,7 @@ export class Bitrix24Transformer implements MessageTransformer<Bitrix24WebhookDt
 				message: messageText,
 				direction: "inbound",
 				phone: callerPhone,
+				chatId: callerPhone,
 				portalDomain: "",
 				senderName: `WhatsApp ${callerPhone}`,
 			};
@@ -451,9 +470,20 @@ export class Bitrix24Transformer implements MessageTransformer<Bitrix24WebhookDt
 				throw new Error("No phone number found in webhook data");
 			}
 
+			const connector = bitrixWebhook.data.CONNECTOR
+				|| bitrixWebhook.data.connector
+				|| bitrixWebhook.CONNECTOR
+				|| bitrixWebhook.data.FIELDS?.CONNECTOR
+				|| "";
 			let chatId: string;
 
-			if (/^\d{15,}$/.test(phone)) {
+			if (connector === "greenapi_telegram") {
+				chatId = phone.trim();
+				if (!chatId) {
+					throw new Error("Telegram chat id is empty");
+				}
+				this.logger.info(`Sending Telegram message to chat: ${chatId}`);
+			} else if (/^\d{15,}$/.test(phone)) {
 				chatId = `${phone}@g.us`;
 				this.logger.info(`Sending message to group chat: ${chatId}`);
 			} else {

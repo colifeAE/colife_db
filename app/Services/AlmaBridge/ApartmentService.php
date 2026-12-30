@@ -140,17 +140,14 @@ class ApartmentService
             $numberOfBedrooms = (int) ($bedroomsMap[(string) $propertyRaw] ?? 1);
 
             $additionalField = ProjectMapping::getApartmentField('additional_external_id', $projectName);
-            $additionalExternalId = null;
-            if ($additionalField !== null) {
-                $val = ProjectMapping::itemValue($apt, $additionalField);
-                $additionalExternalId = is_array($val) ? ($val[0] ?? null) : $val;
-                if ($additionalExternalId === '') {
-                    $additionalExternalId = null;
-                }
-            }
             $useAdditionalExternalId = ($rentType === 'unit');
-            if ($rentType === 'rooms') {
-                $additionalExternalId = null;
+            $additionalExternalId = null;
+            if ($rentType !== 'rooms' && $additionalField !== null) {
+                $additionalExternalId = $this->resolveWholeApartmentUnitId(
+                    ProjectMapping::itemValue($apt, $additionalField),
+                    $projectName,
+                    $bitrix
+                );
             }
 
             $metroMap = $map['metro_mapping'] ?? [];
@@ -309,5 +306,60 @@ class ApartmentService
             ]);
             throw $e;
         }
+    }
+
+    /**
+     * Bitrix unit id for Alma additional_external_id of a whole apartment.
+     */
+    private function resolveWholeApartmentUnitId(
+        mixed $raw,
+        string $projectName,
+        BitrixWebhookClient $bitrix
+    ): ?string {
+        $ids = [];
+        if (is_array($raw)) {
+            foreach ($raw as $value) {
+                $id = trim((string) $value);
+                if ($id !== '') {
+                    $ids[] = $id;
+                }
+            }
+        } elseif ($raw !== null && trim((string) $raw) !== '') {
+            $ids[] = trim((string) $raw);
+        }
+        $ids = array_values(array_unique($ids));
+        if ($ids === []) {
+            return null;
+        }
+        if (count($ids) === 1) {
+            return $ids[0];
+        }
+
+        $list = $bitrix->call('crm.item.list', [
+            'entityTypeId' => ProjectMapping::unitTypeId($projectName),
+            'filter' => ['@id' => $ids],
+            'select' => ['id', 'stageId'],
+        ]);
+        $items = $list['result']['items'] ?? [];
+        $live = [];
+        if (is_array($items)) {
+            foreach ($items as $item) {
+                if (! is_array($item) || empty($item['id'])) {
+                    continue;
+                }
+                $stage = (string) ($item['stageId'] ?? '');
+                if (str_ends_with($stage, ':FAIL')) {
+                    continue;
+                }
+                $live[(string) $item['id']] = true;
+            }
+        }
+        foreach ($ids as $id) {
+            if (isset($live[$id])) {
+                return $id;
+            }
+        }
+
+        return $ids[0];
     }
 }

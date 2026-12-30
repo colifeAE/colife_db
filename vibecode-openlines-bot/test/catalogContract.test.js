@@ -10,7 +10,7 @@ import {
   resolveAvailableFrom,
   setApartmentsCache,
 } from '../lib/catalog.js';
-import { convertPriceVariants, getPriceToCheck } from '../lib/searchApartment.js';
+import { convertPriceVariants, getPriceToCheck, moveInDateFromDays } from '../lib/searchApartment.js';
 import {
   buildUnitQuote,
   ensureUnitCatalogLookup,
@@ -24,6 +24,7 @@ import {
   shownCatalogHasAmount,
   shownCatalogSavedBudgetInText,
   shownCatalogRepeatedBudgetThisTurn,
+  shownCatalogFactsLine,
 } from '../lib/tools.js';
 import { createDialogState } from '../lib/state.js';
 import { shownTypePriceAskAmount } from '../lib/clientIntent.js';
@@ -304,9 +305,174 @@ test('shown catalog price question does not replace the saved client budget', ()
   assert.equal(studioAsk.budget, null);
   assert.deepEqual(studioAsk.types, []);
   assert.equal(shownTypePriceAskAmount('These are over my budget\nAny studio at $10000?'), 10000);
+  const roomAsk = {
+    budget: 8000,
+    listingPrice: null,
+    types: [10, 11],
+    housingRoom: true,
+    wholeApartment: false,
+    housingBoth: false,
+  };
+  keepBudgetAgainstShownListingPrice(
+    state,
+    roomAsk,
+    'Also interested in renting a room too for up to 7.5-8k if that’s possible?',
+  );
+  assert.equal(roomAsk.budget, 8000);
+  assert.deepEqual(roomAsk.types, [10, 11]);
+  assert.equal(roomAsk.housingRoom, true);
   state.extras.lastClientText = 'were these shared?';
   assert.equal(shownCatalogQuestionBlocksSearch(state), true);
   state.extras.lastClientText = 'any studio at $10000?';
   state.extras.lastOfferRejected = true;
   assert.equal(shownCatalogQuestionBlocksSearch(state), true);
+});
+
+test('get_min_price quotes room and apartment floors when type is still open', async () => {
+  const moveIn = moveInDateFromDays(7);
+  setApartmentsCache([
+    {
+      uid: '501',
+      apartmentId: 501,
+      title: 'Single Room Sai Ying Pun',
+      link: 'https://colife.hk/tproduct/501',
+      area: 'Sai Ying Pun',
+      type: 'Single room',
+      rentType: 'R2R',
+      category: 'A',
+      price: 9120,
+      priceVariants: [{ period: '7-12 months', price: '9120' }],
+      availableFrom: 'now',
+    },
+    {
+      uid: '502',
+      apartmentId: 502,
+      title: '2BR Apartment HKU',
+      link: 'https://colife.hk/tproduct/502',
+      area: 'HKU',
+      type: '2BR Apartment',
+      rentType: 'R2R',
+      category: 'A',
+      price: 22400,
+      priceVariants: [{ period: '7-12 months', price: '22400' }],
+      availableFrom: 'now',
+    },
+  ], 2);
+  const open = createDialogState();
+  open.extras.portalId = 2;
+  open.period = 12;
+  open.routingMoveInDate = moveIn;
+  open.savedMoveInDate = moveIn;
+  const split = await executeTool(open, 'get_min_price', {}, { pendingAnswers: [] });
+  assert.equal(split.min_price, 9120);
+  assert.equal(split.room_min_price, 9120);
+  assert.equal(split.apartment_min_price, 22400);
+  const apartment = createDialogState();
+  apartment.extras.portalId = 2;
+  apartment.period = 12;
+  apartment.apartmentType = 'apartment';
+  apartment.routingMoveInDate = moveIn;
+  apartment.savedMoveInDate = moveIn;
+  const onlyApartment = await executeTool(apartment, 'get_min_price', {}, { pendingAnswers: [] });
+  assert.equal(onlyApartment.min_price, 22400);
+  assert.equal(onlyApartment.room_min_price, undefined);
+  assert.equal(onlyApartment.apartment_min_price, undefined);
+});
+
+test('mixed over-budget pack tells the model the apartment floor', async () => {
+  const moveIn = moveInDateFromDays(7);
+  setApartmentsCache([
+    {
+      uid: '601',
+      apartmentId: 601,
+      title: 'Single Room Sai Ying Pun',
+      link: 'https://colife.hk/tproduct/601000000001',
+      area: 'Sai Ying Pun',
+      type: 'Single room',
+      rentType: 'R2R',
+      category: 'A',
+      price: 9120,
+      priceVariants: [{ period: '7-12 months', price: '9120' }],
+      availableFrom: 'now',
+    },
+    {
+      uid: '603',
+      apartmentId: 603,
+      title: 'Single Room Kennedy Town',
+      link: 'https://colife.hk/tproduct/603000000003',
+      area: 'Kennedy Town',
+      type: 'Single room',
+      rentType: 'R2R',
+      category: 'A',
+      price: 10350,
+      priceVariants: [{ period: '7-12 months', price: '10350' }],
+      availableFrom: 'now',
+    },
+    {
+      uid: '604',
+      apartmentId: 604,
+      title: 'Single Room Kennedy Town 2',
+      link: 'https://colife.hk/tproduct/604000000004',
+      area: 'Kennedy Town',
+      type: 'Single room',
+      rentType: 'R2R',
+      category: 'A',
+      price: 10710,
+      priceVariants: [{ period: '7-12 months', price: '10710' }],
+      availableFrom: 'now',
+    },
+    {
+      uid: '602',
+      apartmentId: 602,
+      title: '2BR Apartment HKU',
+      link: 'https://colife.hk/tproduct/602000000002',
+      area: 'HKU',
+      type: '2BR Apartment',
+      rentType: 'R2R',
+      category: 'A',
+      price: 22400,
+      priceVariants: [{ period: '7-12 months', price: '22400' }],
+      availableFrom: 'now',
+    },
+  ], 2);
+  const state = createDialogState();
+  state.extras.portalId = 2;
+  state.extras.housingBoth = true;
+  state.apartmentType = 'apartment';
+  state.budget = 8000;
+  state.period = 12;
+  state.routingMoveInDate = moveIn;
+  state.savedMoveInDate = moveIn;
+  const hit = await executeTool(state, 'search_apartments', { exclude_ids: [] }, { pendingAnswers: [] });
+  assert.ok((hit.apartments || []).length >= 1);
+  assert.equal((hit.apartments || []).every((row) => /single room/i.test(String(row.apartment?.type || ''))), true);
+  assert.match(String(hit.agentInstruction || ''), /Apartments start from 22400/);
+  assert.match(String(hit.agentInstruction || ''), /Say that apartment floor/);
+  assert.match(String(hit.agentInstruction || ''), /catalog type/);
+});
+
+test('shown catalog facts name the catalog type of each unit', () => {
+  setApartmentsCache([
+    {
+      uid: '183664527113',
+      apartmentId: 183664527113,
+      unitNumber: '76.3',
+      title: 'Single Room, Grand Fortune Mansion, Kennedy Town',
+      link: 'https://colife.hk/tproduct/183664527113-single-room-grand-fortune-mansion-kenned',
+      area: 'Kennedy Town',
+      type: 'Single room',
+      rentType: 'R2R',
+      category: 'A',
+      price: 10350,
+      priceVariants: [{ period: '7-12 months', price: '10350' }],
+      availableFrom: 'now',
+      text: 'Private room + living room, 1 shared bathroom and kitchen',
+    },
+  ], 2);
+  const state = createDialogState();
+  state.extras.portalId = 2;
+  state.shownLinks = ['https://colife.hk/tproduct/183664527113-single-room-grand-fortune-mansion-kenned'];
+  const line = shownCatalogFactsLine(state);
+  assert.match(line, /unit 76\.3 Single room/);
+  assert.match(line, /catalog type/);
 });

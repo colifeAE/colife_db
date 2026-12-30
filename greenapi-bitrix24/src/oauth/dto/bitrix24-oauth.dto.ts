@@ -62,6 +62,10 @@ export class Bitrix24InstallDto {
 
 	@IsOptional()
 	@IsString()
+	CONNECTOR?: string;
+
+	@IsOptional()
+	@IsString()
 	event?: string;
 
 	@IsOptional()

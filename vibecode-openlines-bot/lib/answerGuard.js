@@ -6,6 +6,7 @@ import {
   extractApartmentIdsFromUrl,
   extractHttpUrls,
   mergeSearchExcludeIds,
+  normalizeCatalogLink,
   upcomingClientMoveInDate,
 } from './searchApartment.js';
 import { apartmentTypeFromRooms, isSharingSearchIntent, roomsFromCatalogType } from './types.js';
@@ -125,15 +126,54 @@ export function oobCloseDue(state) {
 }
 
 /**
+ * Answering-model leave reason asks to connect a human or stop the bot.
+ *
+ * @param {string|null|undefined} leaveReason
+ * @returns {boolean}
+ */
+export function leaveReasonAsksHuman(leaveReason) {
+  const reason = String(leaveReason || '').trim();
+  if (!reason) return false;
+  const asksHuman = /\b(human|person|manager|operator|specialist|live agent|real person)\b/i.test(reason)
+    || /(человек|менеджер|оператор|специалист)/i.test(reason);
+  const refusesAi = /\b(stop using ai|do(?:n't| not) want (?:the )?ai|not (?:a )?bot|dissatisfaction with the ai)\b/i.test(reason)
+    || /(не хочу|хватит).{0,20}(бот|ai|ии)/i.test(reason);
+  if (/\b(book|booking|viewing|view)\b/i.test(reason) && !asksHuman && !refusesAi) {
+    return false;
+  }
+  return asksHuman || refusesAi;
+}
+
+/**
+ * Offer-feedback question after a shown pack is not a qualify reask.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @returns {boolean}
+ */
+function offerFeedbackAskDue(state) {
+  return (state.shownLinks || []).length > 0
+    && (
+      clientIntentFlag(state, 'offerReject')
+      || Boolean(state.extras?.awaitingOfferFeedback)
+    )
+    && !state.extras?.offerFeedbackDone;
+}
+
+/**
  * Block early leave while out_of_budget ladder is incomplete.
  *
  * @param {import('./state.js').DialogState} state
+ * @param {string|null|undefined} [leaveReason]
  * @returns {null|{ ok: false, blocked: true, error: string, agentInstruction: string }}
  */
-export function oobLeaveGate(state) {
+export function oobLeaveGate(state, leaveReason = null) {
   const oob = state.activeScenario === 'out_of_budget' || state.category === 'out_of_budget';
   if (!oob) return null;
-  if (clientIntentFlag(state, 'wantsOperator') || clientIntentFlag(state, 'wantsEnd')) return null;
+  if (
+    clientIntentFlag(state, 'wantsOperator')
+    || clientIntentFlag(state, 'wantsEnd')
+    || leaveReasonAsksHuman(leaveReason)
+  ) return null;
   if (!state.extras?.oobMinQuoted) {
     return {
       ok: false,
@@ -217,12 +257,12 @@ export function oobLeaveGate(state) {
  * @returns {null|{ ok: false, blocked: true, error: string, agentInstruction: string }}
  */
 export function sharingLeaveGate(state, leaveReason = null) {
-  void leaveReason;
   if (!state?.extras?.sharingMultiResidentHandoff) return null;
   if (
     clientIntentFlag(state, 'wantsOperator')
     || clientIntentFlag(state, 'wantsBooking')
     || clientIntentFlag(state, 'wantsEnd')
+    || leaveReasonAsksHuman(leaveReason)
   ) return null;
   return {
     ok: false,
@@ -461,6 +501,7 @@ export async function unansweredQualifyFlexDue(state, userTurns, slotsBefore, sl
   }
   if (state?.unitNumber || isCatalogUnitConfirmed(state)) return false;
   if (!upcomingClientMoveInDate(state?.routingMoveInDate || state?.savedMoveInDate)) return false;
+  if (!(Number(state?.period) > 0)) return false;
   if (countMissingCoreQualify(state) <= 0 && (state?.apartmentType || (state?.types || []).length)) {
     return false;
   }
@@ -860,6 +901,46 @@ export function searchBatchShowsRooms(runtime) {
 }
 
 /**
+ * True when the last mixed search pack contains only Single/Ensuite rooms.
+ *
+ * @param {{ lastSearchApartments?: object[] }|null|undefined} runtime
+ * @returns {boolean}
+ */
+function searchBatchRoomsOnly(runtime) {
+  const rows = Array.isArray(runtime?.lastSearchApartments) ? runtime.lastSearchApartments : [];
+  if (!rows.length) return false;
+  return rows.every((row) => {
+    const code = roomsFromCatalogType(row?.apartment?.type);
+    return code === 10 || code === 11;
+  });
+}
+
+/**
+ * Client line with the apartment catalog floor when a mixed pack showed only rooms.
+ *
+ * @param {import('./state.js').DialogState} state
+ * @param {number} min
+ * @returns {string}
+ */
+function mixedPackApartmentFloorLead(state, min) {
+  const lang = state?.language || 'en';
+  if (lang === 'ru') return `Квартиры начинаются от ${min}.`;
+  if (lang === 'yue') return `公寓由 ${min} 起。`;
+  return `Apartments start from ${min}.`;
+}
+
+/**
+ * True when the reply already names the apartment catalog floor.
+ *
+ * @param {string} text
+ * @param {number} min
+ * @returns {boolean}
+ */
+function replyHasCatalogAmount(text, min) {
+  return String(text || '').replace(/[\s,\u00a0]/g, '').includes(String(min));
+}
+
+/**
  * True when every above-budget shown price is within the slight over-budget cap.
  *
  * @param {import('./state.js').DialogState} state
@@ -1173,41 +1254,57 @@ export function namedAreaDroppedLead(areas, lang) {
  * @returns {string}
  */
 export function ensureCatalogOfferCaption(text, state, runtime) {
-  let body = String(text || '').trim();
+  let body = String(text || '').trim()
+    .replace(/^(?:I can offer[^\n]*|Могу предложить[^\n]*|可以提供[^\n]*)\n+/i, '')
+    .replace(/\n(?:I can offer[^\n]*|Могу предложить[^\n]*|可以提供[^\n]*)(?=\n|$)/gi, '')
+    .trim();
   const areaLead = Boolean(state?.extras?.oobAreaDropped)
     ? namedAreaDroppedLead(state.extras?.oobRequestedArea, state.language || 'en')
     : '';
+  const kind = catalogOfferCaptionKind(state, runtime);
+  const count = Number(runtime?.lastSearchCount) || (runtime?.lastSearchApartments || []).length;
+  const leads = [];
   if (
     areaLead
     && !catalogCaptionPresent(body, areaLead)
     && !/no free options in|свободных вариантов нет|冇空置選擇/i.test(body)
   ) {
-    body = `${areaLead}\n${body}`.trim();
+    leads.push(areaLead);
   }
-  const kind = catalogOfferCaptionKind(state, runtime);
-  if (!kind) return body;
-  const count = Number(runtime?.lastSearchCount) || (runtime?.lastSearchApartments || []).length;
-  const required = catalogCaptionStatement(catalogOfferCaption(state, kind, count, runtime));
-  let next = catalogCaptionPresent(body, required) ? body : `${required}\n${body}`.trim();
+  if (kind) {
+    const required = catalogCaptionStatement(catalogOfferCaption(state, kind, count, runtime));
+    if (!catalogCaptionPresent(body, required)) leads.push(required);
+    if (
+      kind !== 'budget'
+      && kind !== 'budget_mixed'
+      && kind !== 'budget_or_type'
+      && searchBatchAllAboveBudget(state, runtime)
+      && !catalogCaptionPresent(body, catalogCaptionStatement(overBudgetOfferCaption(state, count, runtime)))
+    ) {
+      leads.push(catalogCaptionStatement(overBudgetOfferCaption(state, count, runtime)));
+    } else if (
+      kind !== 'budget'
+      && kind !== 'budget_mixed'
+      && kind !== 'budget_or_type'
+      && searchBatchSomeAboveBudget(state, runtime)
+      && !catalogCaptionPresent(body, catalogCaptionStatement(mixedBudgetOfferCaption(state, count, runtime)))
+      && !catalogCaptionPresent(body, catalogCaptionStatement(overBudgetOfferCaption(state, count, runtime)))
+    ) {
+      leads.push(catalogCaptionStatement(mixedBudgetOfferCaption(state, count, runtime)));
+    }
+  }
+  let next = leads.length ? `${leads.join(' ')}\n${body}`.trim() : body;
+  const apartmentFloor = Number(state?.extras?.lastApartmentMinPrice);
   if (
-    kind !== 'budget'
-    && kind !== 'budget_mixed'
-    && kind !== 'budget_or_type'
-    && searchBatchAllAboveBudget(state, runtime)
-    && !catalogCaptionPresent(next, catalogCaptionStatement(overBudgetOfferCaption(state, count, runtime)))
+    state?.extras?.housingBoth
+    && searchBatchRoomsOnly(runtime)
+    && Number.isFinite(apartmentFloor)
+    && apartmentFloor > 0
+    && !replyHasCatalogAmount(next, apartmentFloor)
   ) {
-    next = `${catalogCaptionStatement(overBudgetOfferCaption(state, count, runtime))}\n${next}`.trim();
-  } else if (
-    kind !== 'budget'
-    && kind !== 'budget_mixed'
-    && kind !== 'budget_or_type'
-    && searchBatchSomeAboveBudget(state, runtime)
-    && !catalogCaptionPresent(next, catalogCaptionStatement(mixedBudgetOfferCaption(state, count, runtime)))
-    && !catalogCaptionPresent(next, catalogCaptionStatement(overBudgetOfferCaption(state, count, runtime)))
-  ) {
-    next = `${catalogCaptionStatement(mixedBudgetOfferCaption(state, count, runtime))}\n${next}`.trim();
+    next = `${next}\n${mixedPackApartmentFloorLead(state, apartmentFloor)}`.trim();
   }
-  if (replyShowsCatalog(next) && !/[?？]/.test(next)) {
+  if (kind && replyShowsCatalog(next) && !/[?？]/.test(next)) {
     next = `${next}\n${catalogOfferClosingQuestion(state, count)}`.trim();
   }
   return next;
@@ -1641,7 +1738,7 @@ export async function guardMakeAnswer(state, text, runtime = null) {
         || (reask === 'type' && offeredKind === 'type')
         || (reask === 'budget' && offeredKind === 'budget')
       );
-    if (!shortTermPeriodAsk && !flexAfterEmpty && !flexAfterOffer) {
+    if (!shortTermPeriodAsk && !flexAfterEmpty && !flexAfterOffer && !offerFeedbackAskDue(state)) {
       return {
         ok: false,
         blocked: true,
@@ -1792,6 +1889,32 @@ export async function guardMakeAnswer(state, text, runtime = null) {
     && !state.extras?.qualifyFlexOffer
     && state.activeScenario !== 'short_term'
     && state.category !== 'short_term';
+  const catalog = loadOfferApartments(state?.extras?.portalId);
+  if (catalog.length) {
+    const allowed = new Set(
+      [
+        ...(Array.isArray(runtime?.lastSearchLinks) ? runtime.lastSearchLinks : []),
+        ...(Array.isArray(state?.shownLinks) ? state.shownLinks : []),
+      ].map((link) => normalizeCatalogLink(link)).filter(Boolean),
+    );
+    const unknown = extractHttpUrls(t).filter((raw) => {
+      const url = normalizeCatalogLink(raw);
+      const ids = extractApartmentIdsFromUrl(raw);
+      if (!ids.length) return false;
+      if (allowed.has(url)) return false;
+      return !ids.some((id) => catalog.some((item) => Number(item.uid || item.apartmentId) === Number(id)));
+    });
+    if (unknown.length) {
+      return {
+        ok: false,
+        blocked: true,
+        error: 'unknown_catalog_link',
+        agentInstruction:
+          `Use only links from the latest search_apartments or get_apartment_by_unit_number result. Unknown catalog links: ${unknown.join(' ')}`,
+      };
+    }
+  }
+
   if (searchJustRan && Number(n) > 0 && lastSearchLinks.length && !stayMissingForLinks) {
     const answerIds = new Set();
     const urls = extractHttpUrls(t);

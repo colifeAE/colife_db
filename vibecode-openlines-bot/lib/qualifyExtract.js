@@ -16,7 +16,7 @@ import {
   parseMoveInExtractPayload,
   todayIso,
 } from './moveInExtract.js';
-import { applyClientIntent, emptyClientIntent, normalizeClientIntent } from './clientIntent.js';
+import { applyClientIntent, emptyClientIntent, flagTrue, normalizeClientIntent } from './clientIntent.js';
 const ALLOWED_TYPES = new Set([0, 1, 2, 3, 10, 11]);
 const ALLOWED_RESIDENTS = new Set(['alone', 'couple', 'family', 'friends']);
 const ALLOWED_CURRENCIES = new Set(['HKD', 'AED', 'USD']);
@@ -1741,7 +1741,7 @@ function claimedIntentFlag(parsed, snake, camel) {
     ? parsed.client_intent
     : (parsed?.clientIntent && typeof parsed.clientIntent === 'object' ? parsed.clientIntent : null);
   const value = parsed?.[snake] ?? parsed?.[camel] ?? nested?.[snake] ?? nested?.[camel];
-  return value === true || value === 1 || value === '1' || value === 'true';
+  return flagTrue(value);
 }
 
 /**
@@ -1834,13 +1834,15 @@ export async function confirmClientWantsOperator(input) {
     system: [
       'Classify whether this client message asks for a human, manager, or operator.',
       'Return JSON only with key wants_operator.',
-      'wants_operator is true when the client asks to speak with a person, manager, or operator, asks whether they are talking to a real person rather than a bot, asks to be contacted later and leaves a phone number, or agrees to the previous bot offer to connect a specialist.',
+      'wants_operator is true when the client asks to speak with a person, manager, or operator, asks whether they are talking to a real person rather than a bot, asks to stop using AI or not talk to a bot, asks to be contacted later and leaves a phone number, or agrees to the previous bot offer to connect a specialist.',
       'A viewing request or a question about a unit is false unless they also ask to talk to a human.',
     ],
     shots: [
       { role: 'user', content: 'Interested in unit 42.2' },
       { role: 'assistant', content: '{"wants_operator":false}' },
       { role: 'user', content: 'Can I speak to a manager?' },
+      { role: 'assistant', content: '{"wants_operator":true}' },
+      { role: 'user', content: 'I want more from a place, stop using ai' },
       { role: 'assistant', content: '{"wants_operator":true}' },
       { role: 'user', content: '飞机要起飞了，落地联系，69160792，加我' },
       { role: 'assistant', content: '{"wants_operator":true}' },
@@ -1876,10 +1878,13 @@ export async function confirmClientWantsEnd(input) {
       'Return JSON only with key wants_end.',
       'wants_end is true when the client ends the conversation, including thanks and no need, goodbye, or not interested after seeing options.',
       'Saying they will look first is false, even if the same message also says thanks.',
+      'A short yes, ys, or thanks that agrees to the previous bot question is false, including ys thx after an offer to find other options.',
       'A price, sharing, or availability question is false.',
     ],
     shots: [
       { role: 'user', content: 'I see, I will have a look first thanks' },
+      { role: 'assistant', content: '{"wants_end":false}' },
+      { role: 'user', content: 'Previous bot: If that studio is unavailable, would you like me to find other studio options?\nys thx' },
       { role: 'assistant', content: '{"wants_end":false}' },
       { role: 'user', content: 'no need then, it is too high and out of my budget, thank you' },
       { role: 'assistant', content: '{"wants_end":true}' },
@@ -2482,9 +2487,12 @@ export async function confirmClientHousingBoth(input) {
       'Return JSON only with key housing_both.',
       'housing_both is true only when the client wants both housing types, not only one of them.',
       'A question whether apartments, rooms, or both are available is false.',
+      'A question how much a room or an apartment costs is false.',
     ],
     shots: [
       { role: 'user', content: 'Are there full apartments available or just rooms?' },
+      { role: 'assistant', content: '{"housing_both":false}' },
+      { role: 'user', content: 'How much for room? And how much for apartment?' },
       { role: 'assistant', content: '{"housing_both":false}' },
       { role: 'user', content: 'Apartment and room too' },
       { role: 'assistant', content: '{"housing_both":true}' },
@@ -2707,7 +2715,7 @@ export async function extractClientQualify(input) {
             : 'The bot has not asked the 30-day minimum yet.',
           'Return JSON only with keys move_in_date, budget, budget_currency, unlimited_budget, listing_price, period_months, types, housing_both, housing_room, whole_apartment, area, residents, guests, lead_intent, short_term_accept, wants_operator, wants_booking, wants_end, offer_reject, offer_reject_reason, affirmative, negative, qualify_refusal, more_options, all_options, area_flexible, image_mention, greeting_only, language_switch, kb_question, flex_accept, flex_reject, sharing_accept.',
           'Use null, false, or [] when this message does not name that slot. Do not invent unnamed values.',
-          'Boolean intent flags are true only when this message means that, in any language or phrasing. wants_operator is a request for a human, manager, or operator, including asking to be contacted later, adding a phone number after a flight, or agreeing to the previous bot offer to connect a specialist. wants_booking is viewing, booking, or taking a unit. Naming a unit, asking for more info, saying interested in a unit, or saying I want unit 42.2 with a move-in date is not wants_booking. Quoted or forwarded support-team text that asks the client about a viewing is not wants_booking. wants_end is true when the client ends the conversation, including thanks and no need, goodbye, or not interested after seeing options. Saying they will look first is not wants_end. offer_reject is refusing the shown options, including saying the shown price is too high or out of budget. A price question about a shown option is not offer_reject. A question whether private options exist in the saved budget is not offer_reject. offer_reject_reason is true when that refusal names price, area, type, size, or another reason. affirmative is agreement with the previous bot question. negative is refusal of that question. qualify_refusal is refusing to name a still-missing qualify field, such as I do not know, not I do not know the exact date. more_options asks for the next options. all_options asks to see all matching listings or every available option. Saying the client will check, look at, or review the shown options is not all_options. area_flexible says the area does not matter or should change. image_mention says the client already sent a photo the bot cannot see; asking the bot to send a picture is false. greeting_only is a greeting with no rental details. language_switch is en, ru, or yue only when the client asks to change reply language, otherwise null. kb_question is long_stay only when this message asks whether a long-term stay is allowed, or whether they can stay long-term or for a year. A question about the minimum stay, the shortest stay, or whether a short stay such as 2 weeks is allowed is not kb_question. kb_question is whatsapp only when this message asks for WhatsApp or another phone contact. kb_question is discount only when this message asks about a discount or promo. A question about bathroom, sharing, location, pets, furniture, or another amenity is not kb_question. A statement that the client wants a long-term stay is the stay length, not kb_question. flex_accept agrees to a shown alternative stay, date, type, or budget. flex_reject refuses that alternative. sharing_accept agrees to consider a coliving room.',
+          'Boolean intent flags are true only when this message means that, in any language or phrasing. wants_operator is a request for a human, manager, or operator, including asking to stop using AI or not talk to a bot, asking to be contacted later, adding a phone number after a flight, or agreeing to the previous bot offer to connect a specialist. wants_booking is viewing, booking, or taking a unit. Naming a unit, asking for more info, saying interested in a unit, or saying I want unit 42.2 with a move-in date is not wants_booking. Quoted or forwarded support-team text that asks the client about a viewing is not wants_booking. wants_end is true when the client ends the conversation, including thanks and no need, goodbye, or not interested after seeing options. Saying they will look first is not wants_end. A short yes, ys, or thanks that agrees to the previous bot question, including ys thx after an offer to find other options, is not wants_end. offer_reject is refusing the shown options, including saying the shown price is too high or out of budget. A price question about a shown option is not offer_reject. A question whether private options exist in the saved budget is not offer_reject. offer_reject_reason is true, or the named reason such as price, area, type, size, or nicer, when that refusal names why the shown options do not fit. affirmative is agreement with the previous bot question. negative is refusal of that question. qualify_refusal is refusing to name a still-missing qualify field, such as I do not know, not I do not know the exact date. more_options asks for the next options. all_options asks to see all matching listings or every available option. Saying the client will check, look at, or review the shown options is not all_options. area_flexible says the area does not matter or should change. image_mention says the client already sent a photo the bot cannot see; asking the bot to send a picture is false. greeting_only is a greeting with no rental details. language_switch is en, ru, or yue only when the client asks to change reply language, otherwise null. kb_question is long_stay only when this message asks whether a long-term stay is allowed, or whether they can stay long-term or for a year. A question about the minimum stay, the shortest stay, or whether a short stay such as 2 weeks is allowed is not kb_question. kb_question is whatsapp only when this message asks for WhatsApp or another phone contact. kb_question is discount only when this message asks about a discount or promo. A question about bathroom, sharing, location, pets, furniture, or another amenity is not kb_question. A statement that the client wants a long-term stay is the stay length, not kb_question. flex_accept agrees to a shown alternative stay, date, type, or budget. flex_reject refuses that alternative. sharing_accept agrees to consider a coliving room.',
           'A named day and month is a move-in date. If no year is written and that day already passed this year, still return this year\'s calendar day; runtime will move it to the next upcoming date.',
           'If the client wrote a year, including a two-digit year such as 20th Dec 26 or 20/12/26, keep that year. If that explicit-year date is already past, return null.',
           'Dotted dates are day/month: 20.12.2026 is 20 December 2026. Slash dates keep day/month only when one part cannot be a month: 20/12/2026 is 20 December 2026, 12/20/2026 is 20 December 2026. If both slash parts are 12 or less and different, such as 01/10/2027 or 10/01/2027, return null.',
@@ -2726,7 +2734,7 @@ export async function extractClientQualify(input) {
           'budget is the monthly amount the client is ready to pay, as a number. 15k is 15000. For a range use the high end. unlimited_budget true only if the client said the budget is unlimited. budget_currency is HKD, AED, or USD only when named, otherwise null. Years 2000-2100 are not a budget unless marked as money.',
           'listing_price is the advertised or asked unit price, as a number, when the client is asking about that listing rather than stating their own budget. 15k is 15000. A listing or property price is not the client budget unless they say it is their budget. Asking whether a named listing price is still available is listing_price, not budget. After options are shown, asking whether a shown monthly price is 22000 or 23900 is listing_price, not a new client budget. A starting catalog amount such as apartments from 8400 or from 8,400 HKD is neither listing_price nor the client budget. Restating or asking about the client monthly amount, such as 8000 or less or $8000 per month, is budget, not listing_price. If the same amount is both, put it in listing_price and leave budget null.',
           'period_months is the stay length. 2 weeks is 0.5. weekly, per week, or less than a month is under 1, for example 0.25 or 0.5. A stay range such as 26th of Dec to Jan 4th is the length of that range in months, under 1 when it is shorter than 30 days. a year is 12. 一年 or 一年以上 is 12. A long-term apartment, long stay, long-term rent, 長租, or долгосрочная аренда without a shorter named stay is 12. A question whether long stay is allowed is not the client stay length. in N months as a move-in delay is not a stay length. A deposit length such as 1 month deposit is not a stay length. next year in a move-in phrase is not a stay length.',
-          'types uses 0 studio, 1 one-bedroom, 2 two-bedroom, 3 three-bedroom, 10 single room, 11 ensuite. housing_both true only if the client asked for apartment and room. A question whether apartments, rooms, or both are available is not housing_both, housing_room, whole_apartment, or types. housing_room true if the client wants a room, including when no bedroom or sharing code is named. A question whether a shown place has a shared living room or bathroom is not housing_room. whole_apartment true if the client wants a whole apartment or flat. A question whether private apartments exist in a budget is not whole_apartment.',
+          'types uses 0 studio, 1 one-bedroom, 2 two-bedroom, 3 three-bedroom, 10 single room, 11 ensuite. housing_both true only if the client asked for apartment and room. A question whether apartments, rooms, or both are available is not housing_both, housing_room, whole_apartment, or types. A question how much a room or an apartment costs is not housing_both, housing_room, whole_apartment, or types. housing_room true if the client wants a room, including when no bedroom or sharing code is named. A question whether a shown place has a shared living room or bathroom is not housing_room. whole_apartment true if the client wants a whole apartment or flat. A question whether private apartments exist in a budget is not whole_apartment.',
           `area is only a district the client named. Return canonical handbook names: ${handbookAreaNames}. Map typos, missing letters, and short forms to those names. If the client did not name a district, return [].`,
           'residents is alone, couple, family, or friends. guests is the people who will occupy the requested stay, not later arrivals.',
           'lead_intent is rental, tenant, recruiting, corporate, or non_target. tenant is only when this client is a current resident writing about their own stay, repair, move-out, or renewal. Quoted or forwarded support-team text, a repair of a listing, or a viewing request is rental, not tenant. recruiting is a job or vacancy request. corporate is company or staff housing. non_target is partnership, cooperation, or another non-rental request. A WhatsApp, phone, Instagram, viewing, discount, or long-stay question is rental, not non_target. Otherwise rental. short_term_accept true only if the bot already asked the 30-day minimum and the client agrees, including yes, yes I am, ok, or 30 days is fine. Do not invent unnamed slots.',

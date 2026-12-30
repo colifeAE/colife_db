@@ -54,6 +54,8 @@ import {
   scenarioForCategory,
 } from './scenarios.js';
 import {
+  APARTMENT_TYPE_CODES,
+  SHARING_TYPE_CODES,
   coerceTypesForApartmentIntent,
   isWholeApartmentIntent,
   occupancyGuestCount,
@@ -66,7 +68,7 @@ import {
   writeLeaveSnapshot,
   writeMoveInDate,
 } from './crm.js';
-import { clientIntentFlag } from './clientIntent.js';
+import { clientIntentFlag, shownTypePriceAskAmount } from './clientIntent.js';
 import { clientTextHasAmount } from './qualifyExtract.js';
 import { classifiedBotReplyActs, classifyBotReplyForText } from './askedQualifyFields.js';
 import {
@@ -79,6 +81,7 @@ import {
   oobLeaveGate,
   sharingLeaveGate,
   unitFitLeaveGate,
+  leaveReasonAsksHuman,
 } from './answerGuard.js';
 
 /**
@@ -283,6 +286,76 @@ export function shownCatalogApartments(state) {
 }
 
 /**
+ * Catalog type facts for units already shown to the client.
+ *
+ * @param {import('./state.js').DialogState|null|undefined} state
+ * @returns {string}
+ */
+export function shownCatalogFactsLine(state) {
+  const bits = shownCatalogApartments(state).map((item) => {
+    const unit = String(item?.unitNumber || '').trim();
+    const type = String(item?.type || '').trim();
+    if (!type) return '';
+    return unit ? `unit ${unit} ${type}` : type;
+  }).filter(Boolean);
+  if (!bits.length) return '';
+  return `Shown catalog units: ${bits.join('; ')}. Name each shown unit by this catalog type. Listing copy that says private room means a private bedroom in a shared flat.`;
+}
+
+/**
+ * True when the model should receive separate room and apartment catalog floors.
+ *
+ * @param {import('./state.js').DialogState|null|undefined} state
+ * @param {number[]|null|undefined} types
+ * @returns {boolean}
+ */
+function shouldQuoteSplitCatalogMins(state, types) {
+  if (state?.extras?.housingBoth) return true;
+  const codes = (Array.isArray(types) ? types : []).map(Number).filter((n) => Number.isFinite(n));
+  const hasApartment = codes.some((code) => APARTMENT_TYPE_CODES.includes(code));
+  const hasRoom = codes.some((code) => SHARING_TYPE_CODES.includes(code));
+  if (hasApartment && hasRoom) return true;
+  return !codes.length && !String(state?.apartmentType || '');
+}
+
+/**
+ * Room and apartment catalog floors for the saved stay and move-in.
+ *
+ * @param {number|null|undefined} portalId
+ * @param {number|null|undefined} period
+ * @param {string|null|undefined} moveIn
+ * @param {number|null|undefined} guests
+ * @param {string|null|undefined} currency
+ * @param {string|null|undefined} windowStart
+ * @returns {{ room_min_price?: number, apartment_min_price?: number }}
+ */
+function splitCatalogMinPrices(portalId, period, moveIn, guests, currency, windowStart) {
+  const rooms = getMinPrice(SHARING_TYPE_CODES, portalId, period, moveIn, guests, currency, windowStart);
+  const apartments = getMinPrice(APARTMENT_TYPE_CODES, portalId, period, moveIn, guests, currency, windowStart);
+  /** @type {{ room_min_price?: number, apartment_min_price?: number }} */
+  const out = {};
+  if (rooms.min_price != null) out.room_min_price = rooms.min_price;
+  if (apartments.min_price != null) out.apartment_min_price = apartments.min_price;
+  return out;
+}
+
+/**
+ * Model instruction for separate room and apartment catalog floors.
+ *
+ * @param {{ room_min_price?: number, apartment_min_price?: number }|null|undefined} result
+ * @returns {string}
+ */
+function splitCatalogMinInstruction(result) {
+  const room = Number(result?.room_min_price);
+  const apartment = Number(result?.apartment_min_price);
+  const bits = [];
+  if (Number.isFinite(room) && room > 0) bits.push(`Rooms start from ${room}.`);
+  if (Number.isFinite(apartment) && apartment > 0) bits.push(`Apartments start from ${apartment}.`);
+  if (!bits.length) return '';
+  return `${bits.join(' ')} If the client asked how much rooms or apartments cost, quote these catalog floors. Do not use a room floor as the apartment floor. Do not invent prices.`;
+}
+
+/**
  * True when the named amount is a headline or ladder price of an already shown unit.
  *
  * @param {import('./state.js').DialogState|null|undefined} state
@@ -411,6 +484,9 @@ export function keepBudgetAgainstShownListingPrice(state, extracted, text) {
     }
   }
   if (!/\?/.test(String(text || '')) || clientStatesOwnBudget(text)) return;
+  const askedShownPriceNow = shownCatalogAmountInText(state, text);
+  const askedTypePrice = shownTypePriceAskAmount(text);
+  if (askedShownPriceNow == null && askedTypePrice == null && extracted.listingPrice == null) return;
   extracted.budget = null;
   extracted.types = [];
   extracted.housingRoom = false;
@@ -601,7 +677,7 @@ export async function assertHandoffAllowed(state, leaveReason = null, runtime = 
   }
   const fitGate = unitFitLeaveGate(state);
   if (fitGate) return fitGate;
-  const oobGate = oobLeaveGate(state);
+  const oobGate = oobLeaveGate(state, leaveReason);
   if (oobGate) return oobGate;
   const sharingGate = sharingLeaveGate(state, leaveReason);
   if (sharingGate) return sharingGate;
@@ -611,7 +687,11 @@ export async function assertHandoffAllowed(state, leaveReason = null, runtime = 
 }
 
 export function handoffSearchGate(state, leaveReason = null) {
-  if (clientIntentFlag(state, 'wantsEnd')) return null;
+  if (
+    clientIntentFlag(state, 'wantsEnd')
+    || clientIntentFlag(state, 'wantsOperator')
+    || leaveReasonAsksHuman(leaveReason)
+  ) return null;
   const scenario = state.activeScenario || '';
   const category = state.category || '';
   if (scenario === 'corporate_accommodation' || category === 'corporate_accommodation') {
@@ -750,7 +830,16 @@ export function handoffSearchGate(state, leaveReason = null) {
     return null;
   }
 
-  if (shown) return null;
+  if (shown) {
+    if (clientIntentFlag(state, 'wantsBooking')) return null;
+    return {
+      ok: false,
+      blocked: true,
+      error: 'booking_or_feedback_required',
+      agentInstruction:
+        'Catalog options are already shown. Keep answering the client and continue the active scenario. leave_chat only if the client asked for a human, confirmed viewing/booking, or ended the conversation.',
+    };
+  }
 
   if (attempts < 1) {
     return {
@@ -1382,8 +1471,33 @@ export async function executeTool(state, name, args, runtime) {
         const price = Number(row.apartment?.priceForPeriod ?? row.apartment?.price);
         return Number(state.budget) > 0 && Number.isFinite(price) && price > Number(state.budget);
       });
+      const mixedSearch = Boolean(state.extras?.housingBoth)
+        || (
+          searchTypes.some((code) => APARTMENT_TYPE_CODES.includes(Number(code)))
+          && searchTypes.some((code) => SHARING_TYPE_CODES.includes(Number(code)))
+        );
+      const packHasApartment = result.apartments.some((row) => {
+        const code = roomsFromCatalogType(row.apartment?.type);
+        return code === 0 || code === 1 || code === 2 || code === 3;
+      });
+      const apartmentFloor = mixedSearch && !packHasApartment
+        ? getMinPrice(
+          APARTMENT_TYPE_CODES,
+          portalId,
+          state.period,
+          searchMoveInDate(state),
+          guests,
+          state.extras?.currency,
+          catalogMoveInSearchArgs(state).move_in_window_start || null,
+        ).min_price
+        : null;
+      if (apartmentFloor != null) state.extras.lastApartmentMinPrice = apartmentFloor;
       result.agentInstruction = [
         `N=${n} option(s). make_answer MUST list every returned option and include each unit number, link, price and short description.`,
+        'Name each option by its catalog type. Listing copy that says private room means a private bedroom in a shared flat.',
+        apartmentFloor != null
+          ? `This pack has no apartments. Apartments start from ${apartmentFloor}. Say that apartment floor in make_answer.`
+          : '',
         n === 1 ? 'Do not say several/a few options — there is exactly one.' : '',
         result.agentInstruction || '',
         hasAlt
@@ -1572,6 +1686,7 @@ export async function executeTool(state, name, args, runtime) {
       };
     }
     const guests = occupancyGuestCount(state);
+    const windowStart = catalogMoveInSearchArgs(state).move_in_window_start || null;
     const result = getMinPrice(
       types,
       portalId,
@@ -1579,21 +1694,41 @@ export async function executeTool(state, name, args, runtime) {
       moveIn,
       guests,
       state.extras?.currency,
-      catalogMoveInSearchArgs(state).move_in_window_start || null,
+      windowStart,
     );
+    if (shouldQuoteSplitCatalogMins(state, types)) {
+      Object.assign(result, splitCatalogMinPrices(
+        portalId,
+        period,
+        moveIn,
+        guests,
+        state.extras?.currency,
+        windowStart,
+      ));
+      if (result.apartment_min_price != null) {
+        state.extras.lastApartmentMinPrice = result.apartment_min_price;
+      }
+    }
     const catalogMin = catalogGeneralMinPrice(portalId, period, guests, state.extras?.currency);
     if (catalogMin != null) state.extras.catalogMinPrice = catalogMin;
     if (result.min_price != null || result.error === 'not_found') {
       state.extras.oobMinQuoted = true;
     }
+    const splitInstruction = splitCatalogMinInstruction(result);
     if (result.min_price != null) {
       state.extras.lastMinPrice = result.min_price;
       const budget = Number(state.budget);
       if (Number.isFinite(budget) && budget > 0 && result.min_price > budget) {
         result.budget_gap = Math.round(result.min_price - budget);
-        result.agentInstruction =
-          `Catalog minimum is ${result.min_price}. Client budget ${budget} — need +${result.budget_gap}. Search and offer the closest catalog options now. Open with: ${overBudgetOfferCaption(state, 2, { lastSearchApartments: [{ apartment: { price: result.min_price } }] }).split(/(?<=[.!?。])\s/)[0]} List price and short description, then ask how the option looks. Do not ask them to raise the budget before they see options.`;
+        result.agentInstruction = [
+          `Catalog minimum is ${result.min_price}. Client budget ${budget} — need +${result.budget_gap}. Search and offer the closest catalog options now. Open with: ${overBudgetOfferCaption(state, 2, { lastSearchApartments: [{ apartment: { price: result.min_price } }] }).split(/(?<=[.!?。])\s/)[0]} List price and short description, then ask how the option looks. Do not ask them to raise the budget before they see options.`,
+          splitInstruction,
+        ].filter(Boolean).join(' ');
+      } else if (splitInstruction) {
+        result.agentInstruction = splitInstruction;
       }
+    } else if (splitInstruction) {
+      result.agentInstruction = [result.agentInstruction || '', splitInstruction].filter(Boolean).join(' ');
     }
     if (runtime) runtime.lastMinPriceResult = result;
     return result;
@@ -2112,7 +2247,7 @@ export async function executeTool(state, name, args, runtime) {
     }
     const fitGate = unitFitLeaveGate(state);
     if (fitGate) return { ...fitGate };
-    const oobGate = oobLeaveGate(state);
+    const oobGate = oobLeaveGate(state, a.reason);
     if (oobGate) return { ...oobGate };
     const sharingGate = sharingLeaveGate(state, a.reason);
     if (sharingGate) return { ...sharingGate };

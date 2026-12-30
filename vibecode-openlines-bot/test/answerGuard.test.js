@@ -57,6 +57,8 @@ test('offer reject reason is read from classified client intent', async () => {
   assert.equal(clientIntentFlag(state, 'offerRejectReason'), false);
   applyClientIntent(state, { offer_reject: true, offer_reject_reason: true });
   assert.equal(clientIntentFlag(state, 'offerRejectReason'), true);
+  applyClientIntent(state, { offer_reject: true, offer_reject_reason: 'type' });
+  assert.equal(clientIntentFlag(state, 'offerRejectReason'), true);
 });
 
 test('budget flex increase is not treated as reask of known budget', async () => {
@@ -89,6 +91,27 @@ test('guardMakeAnswer blocks re-ask of known period/budget', async () => {
   assert.equal(blocked.ok, false);
   assert.equal(blocked.error, 'reask_known_field');
   assert.match(blocked.agentInstruction, /Keep answering the client's question/);
+});
+
+test('guardMakeAnswer allows offer feedback question after a shown reject', async () => {
+  const { applyClientIntent } = await import('../lib/clientIntent.js');
+  const state = createDialogState();
+  state.period = 6;
+  state.budget = 14000;
+  state.routingMoveInDate = '03-01-2027';
+  state.types = [0, 1, 2, 3];
+  state.apartmentType = 'apartment';
+  state.shownLinks = ['https://colife.hk/tproduct/1'];
+  applyClientIntent(state, { offer_reject: true, offer_reject_reason: false });
+  state.extras.awaitingOfferFeedback = true;
+  setAskedQualifyFieldsTestHook(() => ({ asked_fields: ['area', 'budget', 'type'] }));
+  const allowed = await guardMakeAnswer(
+    state,
+    'What doesn’t work for you in this option — the area, the price, or something else?',
+    {},
+  );
+  installAskedQualifyFieldsTestHook();
+  assert.equal(allowed.ok, true);
 });
 
 test('guardMakeAnswer blocks catalog offer before budget', async () => {
@@ -452,6 +475,24 @@ test('oobLeaveGate blocks leave before min quote and studio step', async () => {
   state.types = [0];
   state.extras.oobStudioOffered = true;
   assert.equal(oobLeaveGate(state), null);
+
+  const blockedOperator = createDialogState();
+  blockedOperator.activeScenario = 'out_of_budget';
+  blockedOperator.category = 'out_of_budget';
+  blockedOperator.types = [1];
+  blockedOperator.period = 6;
+  blockedOperator.extras.oobMinQuoted = true;
+  blockedOperator.extras.oobBudgetFlexSearched = true;
+  blockedOperator.extras.oobAreaDropped = true;
+  assert.equal(oobLeaveGate(blockedOperator)?.error, 'oob_stay_required');
+  assert.equal(
+    oobLeaveGate(blockedOperator, 'Client requested a human/person and expressed dissatisfaction with the AI.'),
+    null,
+  );
+  assert.equal(
+    oobLeaveGate(blockedOperator, 'Client requested booking/viewing')?.error,
+    'oob_stay_required',
+  );
 
   const runtime = { pendingAnswers: [], pendingHandoff: null };
   const leave = await executeTool(state, 'leave_chat', { reason: 'done' }, runtime);
@@ -1577,6 +1618,34 @@ test('qualify reply cannot pack more than two missing fields', async () => {
   assert.equal(packedAfterMinStay.error, 'qualify_fields_packed');
 });
 
+test('unknown catalog uid is blocked when the portal catalog is loaded', async () => {
+  setApartmentsCache([
+    {
+      uid: '950566345633',
+      apartmentId: 950566345633,
+      title: 'Studio, Kam Hei Mansion, Central',
+      link: 'https://colife.hk/tproduct/950566345633-studio-kam-hei-mansion-central',
+      type: 'Studio',
+      price: 22500,
+      priceVariants: [{ period: '12 months', price: '22500' }],
+    },
+  ], 2);
+  const state = createDialogState();
+  state.extras.portalId = 2;
+  state.language = 'en';
+  state.budget = 10000;
+  state.period = 12;
+  state.types = [0];
+  state.apartmentType = 'apartment';
+  state.routingMoveInDate = '31-01-2027';
+  const blocked = await guardMakeAnswer(
+    state,
+    'Here is a studio: https://colife.hk/tproduct/123456789-invented-unit Would this work?',
+  );
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.error, 'unknown_catalog_link');
+});
+
 test('mixed budget batch gets a some-above caption', () => {
   const state = createDialogState();
   state.budget = 10000;
@@ -1612,6 +1681,47 @@ test('dropped named area captions other-district catalog', () => {
     runtime,
   );
   assert.match(captioned, /There are no free options in Sheung Wan, Wan Chai, Central/);
+  assert.equal((captioned.match(/I can offer/g) || []).length <= 1, true);
+});
+
+test('mixed rooms-only pack names the apartment floor', () => {
+  const state = createDialogState();
+  state.language = 'en';
+  state.budget = 8000;
+  state.extras.housingBoth = true;
+  state.extras.lastApartmentMinPrice = 20400;
+  const runtime = {
+    lastSearchCount: 2,
+    lastSearchApartments: [
+      { apartment: { type: 'Single room', price: 9120 } },
+      { apartment: { type: 'Single room', price: 10350 } },
+    ],
+  };
+  const captioned = ensureCatalogOfferCaption(
+    'I can offer options above your budget.\n1. https://colife.hk/tproduct/1 — 9120 HKD\n2. https://colife.hk/tproduct/2 — 10350 HKD\nHow do these look?',
+    state,
+    runtime,
+  );
+  assert.match(captioned, /Apartments start from 20400/);
+});
+
+test('stacked model captions collapse to one catalog lead', () => {
+  const state = createDialogState();
+  state.language = 'en';
+  state.budget = 10000;
+  const runtime = {
+    lastSearchCount: 2,
+    lastSearchApartments: [
+      { apartment: { price: 12000 } },
+      { apartment: { price: 12500 } },
+    ],
+  };
+  const captioned = ensureCatalogOfferCaption(
+    'I can offer options with a different move-in date.\nI can offer options above your budget.\n1. https://colife.hk/tproduct/1 — 12000 HKD\n2. https://colife.hk/tproduct/2 — 12500 HKD\nHow do these look?',
+    state,
+    runtime,
+  );
+  assert.equal((captioned.match(/^I can offer/gm) || []).length, 1);
 });
 
 test('unanswered qualify reply asks for flex catalog options', async () => {
@@ -1621,10 +1731,13 @@ test('unanswered qualify reply asks for flex catalog options', async () => {
   assert.equal(await unansweredQualifyFlexDue(state, 2, before, after), false);
   state.routingMoveInDate = '15-02-2027';
   state.transcript = ['User: 15 February', 'Bot: How long will you stay?'];
+  assert.equal(await unansweredQualifyFlexDue(state, 2, before, after), false);
+  state.period = 12;
+  state.transcript = ['User: 15 February, one year', 'Bot: What type of accommodation and what is your monthly budget?'];
   assert.equal(await unansweredQualifyFlexDue(state, 2, before, after), true);
   assert.equal(await unansweredQualifyFlexDue(state, 1, before, after), false);
   assert.equal(
-    await unansweredQualifyFlexDue(state, 2, before, { ...after, period: true }),
+    await unansweredQualifyFlexDue(state, 2, before, { ...after, type: true }),
     false,
   );
   assert.equal(

@@ -647,7 +647,11 @@ export function hydrateStateFromText(state, text, opts = {}) {
       state.extras.offerFeedbackDone = false;
     } else {
       state.extras.lastOfferRejected = true;
-      if (clientIntentFlag(state, 'offerRejectReason') || paramsChanged) {
+      if (
+        clientIntentFlag(state, 'offerRejectReason')
+        || paramsChanged
+        || state.extras?.awaitingOfferFeedback
+      ) {
         state.extras.offerFeedbackDone = true;
         state.extras.awaitingOfferFeedback = false;
       } else {

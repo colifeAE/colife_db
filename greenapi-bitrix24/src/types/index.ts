@@ -12,6 +12,7 @@ export interface Bitrix24PlatformMessage {
 		type?: string;
 	}>;
 	phone: string;
+	chatId: string;
 	portalDomain: string;
 	senderName: string;
 	isGroupChat?: boolean;

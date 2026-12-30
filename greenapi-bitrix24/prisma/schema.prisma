@@ -29,6 +29,13 @@ enum InstanceState {
   yellowCard
   blocked
   starting
+  pendingPassword
+  suspended
+}
+
+enum ChannelType {
+  whatsapp
+  telegram
 }
 
 model Instance {
@@ -36,6 +43,7 @@ model Instance {
   idInstance       BigInt         @unique
   apiTokenInstance String
   stateInstance    InstanceState?
+  channelType      ChannelType    @default(whatsapp)
   userId           String
   user             User           @relation(fields: [userId], references: [id], onDelete: Cascade)
   /// [InstanceSettings]

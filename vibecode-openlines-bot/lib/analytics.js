@@ -18,6 +18,7 @@ export function qualifyFiltersFromState(state) {
     routingMoveInDate: upcomingClientMoveInDate(state?.routingMoveInDate || state?.savedMoveInDate) || null,
     moveInWindowEnd: upcomingClientMoveInDate(state?.extras?.moveInWindowEnd) || null,
     marketingScenario: state?.extras?.marketingScenario || null,
+    marketingMoveIn: Boolean(state?.extras?.marketingMoveIn),
     apartmentType: state?.apartmentType || null,
     residents: state?.residents || null,
     guests: Number(state?.extras?.guests) > 0 ? Number(state.extras.guests) : null,
@@ -50,6 +51,9 @@ export function qualifyFiltersFromState(state) {
     oobMinQuoted: Boolean(state?.extras?.oobMinQuoted),
     catalogMinPrice: Number(state?.extras?.catalogMinPrice) > 0
       ? Number(state.extras.catalogMinPrice)
+      : null,
+    lastApartmentMinPrice: Number(state?.extras?.lastApartmentMinPrice) > 0
+      ? Number(state.extras.lastApartmentMinPrice)
       : null,
     oobTypeFloor: Number.isFinite(Number(state?.extras?.oobTypeFloor))
       ? Number(state.extras.oobTypeFloor)
@@ -127,6 +131,7 @@ export function applyPersistedQualifyFilters(state, meta) {
   if (filters.postponedKeepFar) state.extras.postponedKeepFar = true;
   if (filters.postponedClosed) state.extras.postponedClosed = true;
   if (filters.marketingScenario) state.extras.marketingScenario = String(filters.marketingScenario);
+  if (filters.marketingMoveIn) state.extras.marketingMoveIn = true;
   if (filters.areaFlexible) state.extras.areaFlexible = true;
   if (filters.clientAskedAllOptions) state.extras.clientAskedAllOptions = true;
   if (filters.clientAskedMoreOptions) state.extras.clientAskedMoreOptions = true;
@@ -144,6 +149,9 @@ export function applyPersistedQualifyFilters(state, meta) {
   if (filters.oobMinQuoted) state.extras.oobMinQuoted = true;
   if (Number(filters.catalogMinPrice) > 0) {
     state.extras.catalogMinPrice = Number(filters.catalogMinPrice);
+  }
+  if (Number(filters.lastApartmentMinPrice) > 0) {
+    state.extras.lastApartmentMinPrice = Number(filters.lastApartmentMinPrice);
   }
   if (Number.isFinite(Number(filters.oobTypeFloor))) {
     state.extras.oobTypeFloor = Number(filters.oobTypeFloor);

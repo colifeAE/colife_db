@@ -47,5 +47,15 @@ test('marketing move-in window comes from the scenario fields', () => {
   assert.equal(marketingMoveInWindow(scenario, 'christmas\nmarch 2027', new Date(2026, 11, 28)), null);
   assert.equal(clientNamedOwnMoveIn('christmas\nmarch 2027'), true);
   assert.equal(clientNamedOwnMoveIn('Christmas'), false);
+  assert.equal(clientNamedOwnMoveIn('around 7/1/2026'), false);
+  assert.equal(clientNamedOwnMoveIn('20/12/2027'), true);
   assert.equal(marketingMoveInWindow(scenario, 'Christmas', new Date(2027, 0, 1)), null);
+  assert.equal(marketingMoveInWindow(scenario, 'How much for room?', new Date(2026, 11, 30)), null);
+  const rolled = marketingMoveInWindow(scenario, 'How much for room?', new Date(2026, 11, 30), true);
+  assert.equal(rolled?.moveInDate, '30-12-2026');
+  assert.equal(rolled?.moveInWindowEnd, '31-12-2026');
+  assert.equal(
+    marketingMoveInWindow(scenario, 'christmas\nmarch 2027', new Date(2026, 11, 30), true),
+    null,
+  );
 });

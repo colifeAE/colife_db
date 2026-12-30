@@ -1,5 +1,5 @@
 import olBotConfig from '../config/ol-bot.js';
-import { isTestListing } from './catalog.js';
+import { isTestListing, loadOfferApartments } from './catalog.js';
 import { matchAreasInText } from './handbook.js';
 import {
   APARTMENT_TYPE_CODES,
@@ -119,13 +119,22 @@ export function rememberShownCatalogFromText(state, text) {
   if (!Array.isArray(state.shownLinks)) state.shownLinks = [];
   if (!Array.isArray(state.excludeIds)) state.excludeIds = [];
   const urls = extractHttpUrls(text);
+  const catalog = loadOfferApartments(state.extras?.portalId);
   for (const raw of urls) {
     const url = normalizeCatalogLink(raw);
     if (!/\/tproduct\//i.test(url)) continue;
+    const ids = extractApartmentIdsFromUrl(url);
+    if (
+      catalog.length
+      && ids.length
+      && !ids.some((id) => catalog.some((item) => Number(item.uid || item.apartmentId) === Number(id)))
+    ) {
+      continue;
+    }
     if (!state.shownLinks.some((l) => normalizeCatalogLink(l) === url)) {
       state.shownLinks.push(url);
     }
-    for (const id of extractApartmentIdsFromUrl(url)) {
+    for (const id of ids) {
       if (!state.excludeIds.includes(id)) state.excludeIds.push(id);
     }
   }
@@ -3031,14 +3040,14 @@ export function emptySearchProbeSafetyText(probe, lang, currency = '') {
   const yue = lang === 'yue';
   const money = (n) => (currency ? `${n} ${currency}` : String(n));
   if (!probe?.kind) {
-    if (ru) return 'Сейчас нет вариантов, которые подходят под эти условия.';
-    if (yue) return '而家冇符合呢啲條件嘅選擇。';
-    return 'I could not find options that fit these filters right now.';
+    if (ru) return 'Сейчас нет вариантов, которые подходят под эти даты и бюджет.';
+    if (yue) return '而家冇符合呢啲日期同預算嘅選擇。';
+    return 'I could not find options that fit these dates and budget right now.';
   }
   if (probe.kind === 'period') {
-    if (ru) return `По текущим параметрам свободных вариантов нет. Ближайшие варианты в каталоге — при сроке ${probe.period} мес.${probe.minPrice != null ? ` от ${money(probe.minPrice)}` : ''}. Подойдёт такой срок?`;
-    if (yue) return `而家呢啲條件冇空房。目錄最近嘅選項要租 ${probe.period} 個月${probe.minPrice != null ? `，由 ${money(probe.minPrice)} 起` : ''}。呢個租期得唔得？`;
-    return `No options match the current filters. The closest catalog options need a ${probe.period}-month stay${probe.minPrice != null ? ` from ${money(probe.minPrice)}` : ''}. Would that stay work?`;
+    if (ru) return `На эти даты и бюджет свободных вариантов нет. Ближайшие варианты в каталоге — при сроке ${probe.period} мес.${probe.minPrice != null ? ` от ${money(probe.minPrice)}` : ''}. Подойдёт такой срок?`;
+    if (yue) return `呢啲日期同預算冇空房。目錄最近嘅選項要租 ${probe.period} 個月${probe.minPrice != null ? `，由 ${money(probe.minPrice)} 起` : ''}。呢個租期得唔得？`;
+    return `No options fit these dates and budget. The closest catalog options need a ${probe.period}-month stay${probe.minPrice != null ? ` from ${money(probe.minPrice)}` : ''}. Would that stay work?`;
   }
   if (probe.kind === 'move_in') {
     if (ru) return `На вашу дату заезда свободных вариантов нет. Ближайшие варианты появляются при заезде до ${probe.moveIn}. Подойдёт эта дата?`;
@@ -3051,9 +3060,9 @@ export function emptySearchProbeSafetyText(probe, lang, currency = '') {
     return `Nothing fits the current budget. The closest catalog options start from ${money(probe.budget)}. Would one of those work?`;
   }
   const labels = (probe.types || []).map((code) => typeToLabel(code)).filter(Boolean).join(', ');
-  if (ru) return `По текущим параметрам свободных вариантов нет. Ближайшие варианты в каталоге — ${labels}. Подойдёт этот тип?`;
-  if (yue) return `而家呢啲條件冇空房。目錄最近嘅選項係 ${labels}。呢個類型得唔得？`;
-  return `No options match the current filters. The closest catalog options are ${labels}. Would that type work?`;
+  if (ru) return `На эти даты и бюджет свободных вариантов нет. Ближайшие варианты в каталоге — ${labels}. Подойдёт этот тип?`;
+  if (yue) return `呢啲日期同預算冇空房。目錄最近嘅選項係 ${labels}。呢個類型得唔得？`;
+  return `No options fit these dates and budget. The closest catalog options are ${labels}. Would that type work?`;
 }
 
 /**

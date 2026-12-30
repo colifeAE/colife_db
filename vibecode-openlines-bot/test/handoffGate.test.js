@@ -82,11 +82,13 @@ test('late move-in auto-shows earlier catalog options without rewriting the save
   assert.equal(state.extras.emptySearchOffered, null);
 });
 
-test('gate allows leave when offers were already shown', () => {
+test('gate blocks leave after shown offers until booking, human, or end', () => {
   const state = createDialogState();
   state.searchAttempts = 1;
   state.shownLinks = ['https://colife.ae/catalog/tproduct/1'];
   state.transcript = ['User: ок, спасибо'];
+  assert.equal(handoffSearchGate(state)?.error, 'booking_or_feedback_required');
+  applyClientIntent(state, { wants_booking: true });
   assert.equal(handoffSearchGate(state), null);
 });
 
@@ -99,6 +101,46 @@ test('gate asks offer feedback on bare reject before next search', () => {
   applyClientIntent(state, clientIntentTestStandIn('нет'));
   applyClientIntent(state, clientIntentTestStandIn('нет'));
   assert.equal(handoffSearchGate(state)?.error, 'offer_feedback_required');
+});
+
+test('gate allows leave when answering model hands off a human request', async () => {
+  const state = createDialogState();
+  state.searchAttempts = 1;
+  state.shownLinks = ['https://colife.ae/catalog/tproduct/1'];
+  state.excludeIds = [1];
+  applyClientIntent(state, { offer_reject: true, offer_reject_reason: false });
+  state.extras.awaitingOfferFeedback = true;
+  assert.equal(handoffSearchGate(state)?.error, 'offer_feedback_required');
+  assert.equal(
+    handoffSearchGate(state, 'Client requested a human/person and expressed dissatisfaction with the AI.'),
+    null,
+  );
+  assert.equal(handoffSearchGate(state, 'Client requested booking/viewing')?.error, 'offer_feedback_required');
+
+  const oob = createDialogState();
+  oob.activeScenario = 'out_of_budget';
+  oob.category = 'out_of_budget';
+  oob.types = [1];
+  oob.period = 6;
+  oob.extras.oobMinQuoted = true;
+  oob.extras.oobBudgetFlexSearched = true;
+  oob.extras.oobAreaDropped = true;
+  oob.extras.sandbox = true;
+  const runtime = { pendingAnswers: [], pendingHandoff: null };
+  const bookingLeave = await executeTool(
+    oob,
+    'leave_chat',
+    { reason: 'Client requested booking/viewing' },
+    runtime,
+  );
+  assert.equal(bookingLeave.error, 'oob_stay_required');
+  const humanLeave = await executeTool(
+    oob,
+    'leave_chat',
+    { reason: 'Client requested a human/person and expressed dissatisfaction with the AI.' },
+    runtime,
+  );
+  assert.equal(humanLeave.left, true);
 });
 
 test('gate allows leave when the client ends the conversation', () => {

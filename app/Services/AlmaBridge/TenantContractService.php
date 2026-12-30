@@ -162,7 +162,7 @@ class TenantContractService
             }
 
             $clientAlmaId = $this->ensureClientExists($clientData, $contractType, $projectName);
-            $unitAlmaId = $this->findAlmaObjectById($unitExternalId, $projectName);
+            $unitAlmaId = $this->findAlmaObjectById($unitExternalId, $projectName, $bitrix);
 
             $startField = ProjectMapping::getContractField('start_date', $projectName);
             $endField = ProjectMapping::getContractField('end_date', $projectName);
@@ -260,6 +260,15 @@ class TenantContractService
 
                     return $this->finishSync($bitrix, $contractTypeId, $bitrixId, $created, $clientAlmaId, $projectName);
                 }
+                if ($this->clientChanged($existing, $payload)) {
+                    $created = $this->recreateForClientChange($existing, $payload, $projectName);
+                    BridgeSupport::log()->info(BridgeSupport::trans('log.contract_recreated_client', [], $projectName), [
+                        'contract_id' => $bitrixId,
+                        'alma_id' => $created['response']['id'] ?? null,
+                    ]);
+
+                    return $this->finishSync($bitrix, $contractTypeId, $bitrixId, $created, $clientAlmaId, $projectName);
+                }
                 unset($payload['client_id']);
                 $updated = $this->almaApi->updateTenantContract($existing['id'], $payload);
                 BridgeSupport::log()->info(BridgeSupport::trans('log.contract_sync_ok', [], $projectName), [
@@ -279,6 +288,15 @@ class TenantContractService
                         'contract_id' => $bitrixId,
                         'alma_id' => $created['response']['id'] ?? null,
                         'method' => $created['method'],
+                    ]);
+
+                    return $this->finishSync($bitrix, $contractTypeId, $bitrixId, $created, $clientAlmaId, $projectName);
+                }
+                if ($this->clientChanged($existing, $payload)) {
+                    $created = $this->recreateForClientChange($existing, $payload, $projectName);
+                    BridgeSupport::log()->info(BridgeSupport::trans('log.contract_recreated_client', [], $projectName), [
+                        'contract_id' => $bitrixId,
+                        'alma_id' => $created['response']['id'] ?? null,
                     ]);
 
                     return $this->finishSync($bitrix, $contractTypeId, $bitrixId, $created, $clientAlmaId, $projectName);
@@ -324,7 +342,7 @@ class TenantContractService
                 $unitExternalId = (string) (ProjectMapping::itemValue($contractData, $unitField) ?? '');
                 $almaUnitId = null;
                 if ($unitExternalId !== '') {
-                    $almaUnitId = $this->almaApi->rentalObjectByBitrixId($unitExternalId)['id'] ?? null;
+                    $almaUnitId = $this->resolveAlmaObjectId($unitExternalId, $projectName, $bitrix);
                 }
                 BridgeSupport::addCrmTimelineComment(
                     $bitrix,
@@ -424,16 +442,93 @@ class TenantContractService
         });
     }
 
-    private function findAlmaObjectById(string $bitrixId, string $projectName): int|string
-    {
-        $object = $this->almaApi->rentalObjectByBitrixId($bitrixId);
-        if ($object === null || ! isset($object['id'])) {
+    private function findAlmaObjectById(
+        string $bitrixId,
+        string $projectName,
+        BitrixWebhookClient $bitrix
+    ): int|string {
+        $almaId = $this->resolveAlmaObjectId($bitrixId, $projectName, $bitrix);
+        if ($almaId === null) {
             throw new RuntimeException(
                 BridgeSupport::trans('error.apartment_not_found', ['id' => $bitrixId], $projectName)
             );
         }
 
-        return $object['id'];
+        return $almaId;
+    }
+
+    /**
+     * Bitrix unit/apartment id → Alma rental object id.
+     */
+    private function resolveAlmaObjectId(
+        string $bitrixId,
+        string $projectName,
+        BitrixWebhookClient $bitrix
+    ): int|string|null {
+        $object = $this->almaApi->rentalObjectByBitrixId($bitrixId);
+        if (is_array($object) && isset($object['id'])) {
+            return $object['id'];
+        }
+
+        $apartmentBitrixId = $this->apartmentBitrixIdForUnit($bitrix, $bitrixId, $projectName);
+        if ($apartmentBitrixId === null) {
+            return null;
+        }
+
+        $apartment = $this->almaApi->unitByExternalId($apartmentBitrixId);
+        if ($apartment === null || ! isset($apartment['id'])) {
+            return null;
+        }
+
+        return $apartment['id'];
+    }
+
+    /**
+     * Parent Bitrix apartment id for a unit/room.
+     */
+    private function apartmentBitrixIdForUnit(
+        BitrixWebhookClient $bitrix,
+        string $unitBitrixId,
+        string $projectName
+    ): ?string {
+        $unitTypeId = ProjectMapping::unitTypeId($projectName);
+        if ($unitTypeId <= 0) {
+            return null;
+        }
+
+        try {
+            $unitRes = $bitrix->call('crm.item.get', [
+                'entityTypeId' => $unitTypeId,
+                'id' => $unitBitrixId,
+            ]);
+        } catch (RuntimeException) {
+            return null;
+        }
+
+        $unitItem = $unitRes['result']['item'] ?? null;
+        if (! is_array($unitItem)) {
+            return null;
+        }
+
+        foreach (ProjectMapping::apartmentTypeIds($projectName) as $apartmentTypeId) {
+            $parentId = $unitItem['parentId'.$apartmentTypeId] ?? null;
+            if ($parentId !== null && $parentId !== '' && (int) $parentId > 0) {
+                return (string) $parentId;
+            }
+        }
+
+        $link = ProjectMapping::itemValue(
+            $unitItem,
+            ProjectMapping::unitApartmentField($projectName)
+        );
+        if (is_array($link)) {
+            $link = $link['id'] ?? reset($link);
+        }
+        if ($link === null || $link === '' || $link === false) {
+            return null;
+        }
+
+        return (string) $link;
     }
 
     /**
@@ -455,6 +550,9 @@ class TenantContractService
             $existing = $this->almaApi->tenantByExternalId((string) $payload['external_id']);
             if ($existing === null || empty($existing['id'])) {
                 throw $e;
+            }
+            if ($this->clientChanged($existing, $payload)) {
+                return $this->recreateForClientChange($existing, $payload, $projectName);
             }
             unset($payload['client_id']);
             BridgeSupport::log()->info(BridgeSupport::trans('log.contract_create_conflict_update', [], $projectName), [
@@ -652,6 +750,43 @@ class TenantContractService
         }
 
         return $clientData;
+    }
+
+    /**
+     * @param  array<string, mixed>  $existing
+     * @param  array<string, mixed>  $payload
+     */
+    private function clientChanged(array $existing, array $payload): bool
+    {
+        $current = (string) ($existing['unit_usage']['client_id'] ?? '');
+        $next = (string) ($payload['client_id'] ?? '');
+
+        return $current !== '' && $next !== '' && $current !== $next;
+    }
+
+    /**
+     * Alma rejects client_id changes on PATCH, so the contract is archived and created again.
+     *
+     * @param  array<string, mixed>  $existing
+     * @param  array<string, mixed>  $payload
+     * @return array{method: string, response: array<string, mixed>}
+     */
+    private function recreateForClientChange(array $existing, array $payload, string $projectName): array
+    {
+        $externalId = (string) ($payload['external_id'] ?? '');
+        try {
+            $this->almaApi->archiveTenant($externalId, true);
+        } catch (RuntimeException $e) {
+            if (! str_contains(strtolower($e->getMessage()), 'already archived')) {
+                throw $e;
+            }
+        }
+        $this->clearArchivedId($existing, $projectName);
+
+        return [
+            'method' => 'POST',
+            'response' => $this->almaApi->createTenantContract($payload),
+        ];
     }
 
     /**

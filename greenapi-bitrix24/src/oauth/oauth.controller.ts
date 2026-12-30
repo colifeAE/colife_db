@@ -170,8 +170,8 @@ export class OAuthController {
 		return {
 			title: isRussian ? "Настройки GREEN-API канала" : "GREEN-API Connector Settings",
 			header: {
-				title: isRussian ? "GREEN-API WhatsApp" : "GREEN-API WhatsApp Connector",
-				subtitle: isRussian ? "Настройте ваш WhatsApp инстанс" : "Configure your WhatsApp instance",
+				title: isRussian ? "GREEN-API" : "GREEN-API Connector",
+				subtitle: isRussian ? "Настройте инстанс WhatsApp или Telegram" : "Configure your WhatsApp or Telegram instance",
 				lineInfo: isRussian ? "Линия:" : "Line:",
 			},
 			form: {
@@ -203,7 +203,7 @@ export class OAuthController {
 	}
 
 	private handleConnectorSettings(body: Bitrix24InstallDto, res: Response, lang: string) {
-		let placementOptions = {};
+		let placementOptions: Record<string, any> = {};
 		try {
 			if (body.PLACEMENT_OPTIONS) {
 				placementOptions = JSON.parse(body.PLACEMENT_OPTIONS);
@@ -211,6 +211,9 @@ export class OAuthController {
 			}
 		} catch (e) {
 			this.logger.warn("Could not parse placement options:", e);
+		}
+		if (body.CONNECTOR) {
+			placementOptions.CONNECTOR = body.CONNECTOR;
 		}
 
 		const languageId = lang || "en";
@@ -410,6 +413,7 @@ export class OAuthController {
 						headers: { 'Content-Type': 'application/json' },
 						body: JSON.stringify({
 							ACTION: 'SAVE',
+							CONNECTOR: placementOptions.CONNECTOR,
 							SETTINGS: { instance_id: instanceId, api_token: apiToken },
 							LINE: parseInt(placementOptions.LINE) || 0,
 							auth: {
